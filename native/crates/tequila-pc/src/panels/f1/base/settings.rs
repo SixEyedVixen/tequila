@@ -182,6 +182,8 @@ pub enum Page {
     Picture,
     /// Fields the title reads whose effect on this host is not known.
     Untested,
+    /// The weather and the length of day and night.
+    Weather,
 }
 
 /// One value offered: its text in the file and the menu, and the number
@@ -787,6 +789,7 @@ pub static SETTINGS: std::sync::LazyLock<Vec<Setting>> = std::sync::LazyLock::ne
         let page = match o.page {
             ours::Page::Picture => Page::Picture,
             ours::Page::Untested => Page::Untested,
+            ours::Page::Weather => Page::Weather,
         };
         let new = Setting {
             key: o.key,

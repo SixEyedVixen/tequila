@@ -1,6 +1,6 @@
 # Gyro aiming and Dynamic Weather & Seasons
 
-This build adds both to Tequila. They belong to the classic engine; the native PC version does not read them.
+This build adds both to Tequila. Both ways to run the game have them, the classic engine and the native PC version, with the same options and the same `settings.ini`. In the native version the Weather page is in the F10 menu, and in the F1 menu as a tab.
 
 ## Gyro aiming
 

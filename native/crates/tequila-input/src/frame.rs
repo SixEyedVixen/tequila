@@ -290,6 +290,10 @@ pub(crate) fn next() -> Keys {
         reader.pad_used = true;
     }
     let mut pad = flight::pad(reader.game_pad(out, all));
+    let steering = crate::gyro::frame(!games);
+    if steering != 0.0 {
+        pad.left_x = (pad.left_x + steering).clamp(-1.0, 1.0);
+    }
     if let Some(told) = crate::aim::told() {
         (told.stick)(pad.right_x, pad.right_y, crate::vehicle::seat() != crate::vehicle::Seat::None);
     }

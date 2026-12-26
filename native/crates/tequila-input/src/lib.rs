@@ -19,6 +19,7 @@ mod feel;
 pub mod flight;
 mod frame;
 mod generic;
+mod gyro;
 mod haptics;
 pub mod hotkeys;
 pub mod impulse;

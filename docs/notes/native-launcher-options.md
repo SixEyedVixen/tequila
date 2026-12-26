@@ -43,6 +43,7 @@ arguments, the launcher also sets as variables for Native (`environment` in
 | Allow Tearing | `LARP_NO_TEARING` | yes | |
 | VSync | `LARP_VSYNC` | yes | |
 | Dynamic Weather Fix | `LARP_WEATHER_FIX` | yes | |
+| Gyro aiming and steering, all their options | `LARP_DS_GYRO`, `LARP_DS_GYRO_*` | yes, the same | |
 | DualSense triggers, strength, light bar, haptics, haptics gain, speaker, speaker gain, police radio, PS5 feel, diagnostic log | `LARP_DS_TRIGGERS`, `LARP_DS_TRIGGER_STRENGTH`, `LARP_DS_LIGHTBAR`, `LARP_DS_HAPTICS`, `LARP_HAPTICS_GAIN_DB`, `LARP_DS_SPEAKER`, `LARP_DS_SPEAKER_GAIN_DB`, `LARP_DS_POLICE_RADIO`, `LARP_DS_PS5_FEEL`, `LARP_HAPTICS_LOG` | yes | |
 | Other controllers' LED | `LARP_XBOX_LED` | yes | |
 | DirectStorage cache | `LARP_DSTORAGE_CACHE_GB` | yes | without it 256 GB, as in classic; what was not used for longest goes first |
@@ -68,6 +69,7 @@ arguments, the launcher also sets as variables for Native (`environment` in
 | Key | Native | Who / note |
 | --- | --- | --- |
 | `beer_rr`, `perf_alerts`, `rain_fix` | yes | |
+| the `[weather]` section (Dynamic Weather & Seasons) | yes | the same rows, on the Weather page of F10 |
 | `rr_mode` | no | not needed: no effect in the classic version either. Row says so |
 | `hdr_black_level`, `hdr_brightness`, `hdr_paper_white`, `hdr_peak_brightness`, `panel_opacity` | yes | |
 | `frame_generator` (`dlss`, `fsr`, `xess`) | yes | |

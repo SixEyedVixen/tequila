@@ -1075,7 +1075,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             // Tested options, and an untested one a section names (it then
                             // leaves the untested group).
-                            let o = find(k).filter(|&o| matches!(s.opts[o].def.page, Page::Picture | Page::Untested))?;
+                            let o = find(k).filter(|&o| matches!(s.opts[o].def.page, Page::Picture | Page::Untested | Page::Weather))?;
                             placed[o] = true;
                             Some(Item::Opt(o))
                         })
@@ -1092,6 +1092,9 @@ fn tabs(s: &State) -> Vec<Tab> {
             items: neural::rows().map(Item::Neural).collect(),
         }],
     });
+    let weather: Vec<Item> = (0..s.opts.len()).filter(|&o| !placed[o] && s.opts[o].def.page == Page::Weather).map(Item::Opt).collect();
+    let before_controls = tabs.iter().position(|t| t.name == "look.tab.controls").unwrap_or(tabs.len());
+    tabs.insert(before_controls, Tab { name: "Weather", sections: vec![Section { title: "Dynamic Weather & Seasons", items: weather }] });
     // The trainer's tab, after Controls (`super::trainer`).
     let after_controls = tabs.iter().position(|t| t.name == "look.tab.controls").map_or(tabs.len(), |i| i + 1);
     // Don't tempt me: no Trainer tab.

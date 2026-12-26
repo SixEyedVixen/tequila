@@ -22,6 +22,7 @@ mod image;
 mod jobpool;
 mod joinwake;
 mod lock_retry;
+mod names;
 mod node_lock;
 mod node_wait;
 pub(crate) mod jobs;
@@ -39,7 +40,9 @@ mod record_guard;
 mod record_room;
 mod repairguard;
 pub mod shapes;
+mod sky;
 mod small;
+mod snow;
 mod spins;
 mod split;
 mod tables;
@@ -59,6 +62,7 @@ mod weathers;
 pub mod wide;
 
 pub use small::leave_out_levels;
+pub(crate) use weather::keep_season_in;
 
 /// Where the engine has its functions and data.
 pub fn places() -> Result<&'static Hooks, String> {
@@ -168,6 +172,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // (On unless `LARP_WEATHER_FIX=0`, `LARP_RAIN_FIX=0`.)
     weather::install(base);
     rain::install(base, image::BYTES, weather::installed());
+    sky::install(base);
+    crate::settings::weather::set_hooked(weather::installed());
     tracing::info!("the engine: every change is in place");
     Ok(())
 }

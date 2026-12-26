@@ -239,6 +239,8 @@ fn set_up() -> Result<Option<usize>, String> {
         tracing::info!(ms = began.elapsed().as_millis() as u64, "loading: scale and upscaler on startup thread");
         render::reflex::install(base, hooks);
         tequila_sound::install(base, tequila_sound::Host { begins: Some(engine::placement::sounds), ..tequila_sound::Host::from_env() })?;
+        // (The season of the last session: the classic version goes on with it too.)
+        engine::keep_season_in(at.data.join("weather-season.txt"));
         engine::install(base)?;
         render::watch_scene_bars(base);
         settings::install(base)?;

@@ -45,9 +45,10 @@ pub(super) const HDR_FX_PAGE: usize = 1;
 const UNTESTED_PAGE: usize = 2;
 pub(super) const CONTROLS_PAGE: usize = 3;
 /// What Tequila's other way to run the game does not have.
-const NATIVE_PAGE: usize = 4;
-pub(super) const PAGE_COUNT: usize = 5;
-const PAGE_NAMES: [&str; PAGE_COUNT] = ["Picture", "HDR & FX", "Untested", "Controls", "Native"];
+const WEATHER_PAGE: usize = 4;
+const NATIVE_PAGE: usize = 5;
+pub(super) const PAGE_COUNT: usize = 6;
+const PAGE_NAMES: [&str; PAGE_COUNT] = ["Picture", "HDR & FX", "Untested", "Controls", "Weather", "Native"];
 
 type Pick = Option<usize>;
 
@@ -95,11 +96,12 @@ fn page_of(def: &Setting) -> usize {
     }
     match (def.page, def.key) {
         (Page::Untested, _) => UNTESTED_PAGE,
+        (Page::Weather, _) => WEATHER_PAGE,
         (
             _,
             "hdr" | "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white" | "gamma" | "first_person" | "first_person_fov"
             | "depth_of_field" | "vignette" | "aim_vignette" | "dark_edges" | "heat_haze" | "motion_blur" | "motion_blur_limit" | "motion_blur_scale"
-            | "scaling_mode" | "taa" | "sync_interval" | "rain_fix" | "panel_scale" | "perf_alerts",
+            | "scaling_mode" | "taa" | "sync_interval" | "panel_scale" | "perf_alerts",
         ) => HDR_FX_PAGE,
         _ => PICTURE_PAGE,
     }
@@ -182,6 +184,7 @@ fn status(o: &Shown) -> String {
         Target::NeuralRendering | Target::NeuralRenderingScale => render::neural::status(),
         Target::BeerRr => render::raw::status().into(),
         Target::PerfAlerts => advisor::status(),
+        of if settings::weather::is(of) && !settings::weather::hooked() => "Off until Dynamic Weather Fix is enabled in Launcher.".into(),
         _ => String::new(),
     }
 }
@@ -229,6 +232,13 @@ pub(super) fn title_bar(page: usize) -> Row {
 pub(super) fn limiter_row() -> Row {
     let (text, tone) = advisor::limiter();
     row(Band::Plain, vec![span(1, "Limiter:", Tone::Dim), span(10, text, tone)])
+}
+
+/// The weather and season now, above the options for them.
+fn world_rows(line: &str) -> Vec<Row> {
+    let most = usize::from(COLUMNS - 2);
+    let lines = line.lines().filter(|line| !line.is_empty()).take(4);
+    lines.map(|line| row(Band::Plain, vec![span(1, line.chars().take(most).collect::<String>(), Tone::Value)])).collect()
 }
 
 /// So many rows of text, no more and no less.
@@ -543,10 +553,15 @@ impl Menu {
             PICTURE_PAGE => "Display, performance, upscaling, and world density.",
             HDR_FX_PAGE => "HDR, camera, screen effects, and overlay options.",
             UNTESTED_PAGE => "Read by the title; their effect on this host is not known.",
+            WEATHER_PAGE => "The weather and the length of day and night.",
             _ => "Options only the native way to run the game has.",
         };
         let count = span(WHEN_AT + 6, format!("{}/{}", (at + 1).min(list.len()), list.len()), Tone::Dim);
-        let mut rows = vec![title_bar(self.page), limiter_row(), row(Band::Plain, vec![span(1, about, Tone::Dim), count]), rule()];
+        let mut rows = vec![title_bar(self.page)];
+        if self.page == WEATHER_PAGE {
+            rows.extend(world_rows(&settings::weather::world_line()));
+        }
+        rows.extend([limiter_row(), row(Band::Plain, vec![span(1, about, Tone::Dim), count]), rule()]);
         for slot in 0..VISIBLE {
             let selected = top + slot == at;
             let Some(o) = list.get(top + slot) else {

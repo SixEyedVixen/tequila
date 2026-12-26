@@ -1901,6 +1901,22 @@ mod tests {
             ("quadPrewarm", "LARP_QUAD_PREWARM"),
             ("rainBarriers", "LARP_RAIN_BARRIERS"),
             ("dlssInt8", "LARP_DLSS_INT8"),
+            ("dsGyro", "LARP_DS_GYRO"),
+            ("dsGyroActivation", "LARP_DS_GYRO_ACTIVATION"),
+            ("dsGyroDriving", "LARP_DS_GYRO_DRIVING"),
+            ("dsGyroSpace", "LARP_DS_GYRO_SPACE"),
+            ("dsGyroX", "LARP_DS_GYRO_X"),
+            ("dsGyroY", "LARP_DS_GYRO_Y"),
+            ("dsGyroInvertY", "LARP_DS_GYRO_INVERT_Y"),
+            ("dsGyroSmoothing", "LARP_DS_GYRO_SMOOTHING"),
+            ("dsGyroTightening", "LARP_DS_GYRO_TIGHTENING"),
+            ("dsGyroDeadzone", "LARP_DS_GYRO_DEADZONE"),
+            ("dsGyroAccel", "LARP_DS_GYRO_ACCEL"),
+            ("dsGyroTouch", "LARP_DS_GYRO_TOUCH"),
+            ("dsGyroSteering", "LARP_DS_GYRO_STEERING"),
+            ("dsGyroSteeringSens", "LARP_DS_GYRO_STEERING_SENS"),
+            ("dsGyroSteeringDeadzone", "LARP_DS_GYRO_STEERING_DEADZONE"),
+            ("dsGyroSteeringLock", "LARP_DS_GYRO_STEERING_LOCK"),
             // (Not `shaderReplace`: the launcher names a folder, which native has no use for; it knows the name for `0` alone.)
         ] {
             let noted = controls.contains(&format!("  {option}: noNativeEffect,"));

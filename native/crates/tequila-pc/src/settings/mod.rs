@@ -12,6 +12,7 @@ mod file;
 mod held;
 mod late;
 mod shape;
+pub(crate) mod weather;
 
 pub use controller::{bind_pad, keep_macro};
 #[allow(unused_imports)]
@@ -107,6 +108,7 @@ fn state() -> MutexGuard<'static, Option<State>> {
 
 /// The choice of `of` with this text, or with this number; `Some(None)`: `default`; none: it has no such choice.
 fn choice(of: &Setting, text: &str) -> Option<Option<usize>> {
+    let text = weather::todays(of.target, text);
     if of.is_default_value(text) {
         return Some(None);
     }
@@ -445,6 +447,11 @@ fn tell(o: &Opt) {
         Target::Ours(what) => tell_ours(what, value),
         of @ (Target::PanelScale | Target::PanelOpacity | Target::PerfAlerts) => crate::panels::tequila::settings_are(of, value),
         Target::BeerRr => crate::render::raw::ask(value == Some(1.0)),
+        of @ (Target::WeatherSeasons | Target::RainChance | Target::Hurricanes | Target::RainLength | Target::DayLength | Target::NightLength |
+        Target::Fog | Target::Clouds | Target::Storms | Target::Rain | Target::RainWhere | Target::NewSeasonAfter |
+        Target::DryRain | Target::FallingSnow | Target::SnowDry | Target::SnowRain | Target::WhiteChristmas | Target::SnowMissions |
+        Target::WeathersFrom | Target::MissionWeathers | Target::SleepDelay | Target::SeasonDays | Target::SeasonOn(_) | Target::WeatherPreview |
+        Target::WeatherPick | Target::ShuffleSeason) => weather::tell(of, value),
         // Fields of the engine's settings go to it with them ([`applying`], [`changing`]); so does how far things are drawn. The figures have one side.
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale | Target::PanelSide => {}
     }
@@ -1354,7 +1361,7 @@ mod tests {
         let file = file::File::parse(&text);
         let keys: Vec<_> = file.entries().map(|e| (e.key, e.value)).collect();
         let of = |page| SETTINGS.iter().filter(move |s| s.page == page && !s.at_launch() && !once_chosen(s)).map(|s| (s.key, "default"));
-        assert_eq!(keys, of(larp_game::settings::Page::Picture).chain(of(larp_game::settings::Page::Untested)).collect::<Vec<_>>());
+        assert_eq!(keys, of(larp_game::settings::Page::Picture).chain(of(larp_game::settings::Page::Untested)).chain(of(larp_game::settings::Page::Weather)).collect::<Vec<_>>());
         assert!(opts(&text).iter().all(|o| o.value().is_none()));
     }
 
