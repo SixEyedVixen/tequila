@@ -762,6 +762,10 @@ fn valid_image(base: usize, size: usize, w: &Weather) -> bool {
         (g.atmos_preset_mgr_ptr, 8),
         (g.force_type_idx, 4),
         (g.override_type_idx, 4),
+        (g.over_type_idx, 4),
+        (g.freeze_weather, 1),
+        (g.script_trans_prev, 4),
+        (g.script_trans_next, 4),
     ];
     let f = w.update_dynamic;
     base >= 0x10000
@@ -779,6 +783,9 @@ fn valid_image(base: usize, size: usize, w: &Weather) -> bool {
 
 impl Site {
     /// True only when a story mission or cutscene atmosphere manager owns weather.
+    /// A mission owns it once it puts its own weather on (a lock, a freeze, an
+    /// override or a scripted change): one that leaves the weather alone keeps
+    /// the falling drops, so nothing changes on screen as it starts or ends.
     /// Free-roam weather locks (`force_type_idx`, `override_type_idx`, `over_type_idx`,
     /// `freeze_weather`) are intentionally allowed so player/trainer weather selection
     /// still receives working rain presets and falling drops.
@@ -786,12 +793,27 @@ impl Site {
         let g = &self.globals;
         // SAFETY: valid_image checked each fixed global before installation.
         unsafe {
-            if byte(self.base + g.on_mission_flag) != 0 {
+            if byte(self.base + g.on_mission_flag) != 0 && self.weather_set() {
                 return true;
             }
             let mgr = pointer(self.base + g.atmos_preset_mgr_ptr);
             mgr != 0
                 && (!mgr.is_multiple_of(4) || !cache.check(mgr, 8, false) || word(mgr + 4) != 0)
+        }
+    }
+
+    /// Whether the weather is set by a script: locked, frozen, overridden or in
+    /// a scripted change.
+    fn weather_set(&self) -> bool {
+        let g = &self.globals;
+        // SAFETY: valid_image checked each fixed global before installation.
+        unsafe {
+            word(self.base + g.force_type_idx) as i32 >= 0
+                || word(self.base + g.override_type_idx) as i32 >= 0
+                || word(self.base + g.over_type_idx) as i32 != -1
+                || byte(self.base + g.freeze_weather) != 0
+                || (word(self.base + g.script_trans_prev) as i32 != -1
+                    && word(self.base + g.script_trans_next) as i32 != -1)
         }
     }
 
@@ -933,6 +955,17 @@ unsafe fn tick_at(site: &Site, state: &mut State, enabled: bool) {
             }
         }
     }
+}
+
+/// For the F10 weather line: `None` with the fix off or not installed, else how
+/// hard its rain falls now (`Some(None)`: dry, or the game's own).
+pub(crate) fn status() -> Option<Option<f32>> {
+    let site = SITE.get()?;
+    if !larp_hle::settings::rain_fix().unwrap_or(site.default_on) {
+        return None;
+    }
+    let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    Some(state.fx.map(|(_, mine)| f32::from_bits(mine)))
 }
 
 extern "system" fn hook_update_dynamic() {
@@ -1501,7 +1534,8 @@ mod tests {
         let force = AtomicU32::new(17);
         let over = AtomicU32::new(17);
         let override_type = AtomicU32::new(u32::MAX);
-        let script = AtomicU32::new(17);
+        let script_prev = AtomicU32::new(17);
+        let script_next = AtomicU32::new(17);
         let globals = WeatherGlobals {
             on_mission_flag: mission.as_ptr() as usize,
             freeze_weather: frozen.as_ptr() as usize,
@@ -1510,8 +1544,8 @@ mod tests {
             force_type_idx: force.as_ptr() as usize,
             over_type_idx: over.as_ptr() as usize,
             override_type_idx: override_type.as_ptr() as usize,
-            script_trans_prev: script.as_ptr() as usize,
-            script_trans_next: script.as_ptr() as usize,
+            script_trans_prev: script_prev.as_ptr() as usize,
+            script_trans_next: script_next.as_ptr() as usize,
             ..supported(IMAGE).unwrap().globals
         };
         let site = Site {
@@ -1550,6 +1584,33 @@ mod tests {
         // Mission flag and cutscene atmosphere manager DO yield ownership.
         mission.store(1, Ordering::Relaxed);
         assert!(site.mission_or_cutscene());
+        mission.store(0, Ordering::Relaxed);
+        assert!(!site.mission_or_cutscene());
+
+        // ... but a mission only once it puts its own weather on.
+        for clear in [&force, &over, &override_type, &script_prev, &script_next] {
+            clear.store(u32::MAX, Ordering::Relaxed);
+        }
+        frozen.store(0, Ordering::Relaxed);
+        mission.store(1, Ordering::Relaxed);
+        assert!(!site.mission_or_cutscene());
+        for set in [&force, &over, &override_type] {
+            set.store(5, Ordering::Relaxed);
+            assert!(site.mission_or_cutscene());
+            set.store(u32::MAX, Ordering::Relaxed);
+            assert!(!site.mission_or_cutscene());
+        }
+        // A scripted change needs both ends.
+        script_prev.store(5, Ordering::Relaxed);
+        assert!(!site.mission_or_cutscene());
+        script_next.store(6, Ordering::Relaxed);
+        assert!(site.mission_or_cutscene());
+        script_prev.store(u32::MAX, Ordering::Relaxed);
+        assert!(!site.mission_or_cutscene());
+        script_next.store(u32::MAX, Ordering::Relaxed);
+        frozen.store(1, Ordering::Relaxed);
+        assert!(site.mission_or_cutscene());
+        frozen.store(0, Ordering::Relaxed);
         mission.store(0, Ordering::Relaxed);
         assert!(!site.mission_or_cutscene());
 
@@ -1625,6 +1686,10 @@ mod tests {
                 atmos_preset_mgr_ptr: RAIN_FX_OVERRIDE + 8,
                 force_type_idx: RAIN_FX_OVERRIDE + 16,
                 override_type_idx: RAIN_FX_OVERRIDE + 20,
+                over_type_idx: RAIN_FX_OVERRIDE + 24,
+                freeze_weather: RAIN_FX_OVERRIDE + 28,
+                script_trans_prev: RAIN_FX_OVERRIDE + 32,
+                script_trans_next: RAIN_FX_OVERRIDE + 36,
                 ..supported(IMAGE).unwrap().globals
             },
             default_on: true,
@@ -1633,7 +1698,9 @@ mod tests {
         let field = |rva| unsafe { AtomicU32::from_ptr((site.base + rva) as *mut u32) };
         field(WEATHER_TYPE_COUNT).store(19, Ordering::Relaxed);
         field(site.globals.force_type_idx).store(u32::MAX, Ordering::Relaxed);
-        field(site.globals.override_type_idx).store(u32::MAX, Ordering::Relaxed);
+        for unset in [site.globals.override_type_idx, site.globals.over_type_idx, site.globals.script_trans_prev, site.globals.script_trans_next] {
+            field(unset).store(u32::MAX, Ordering::Relaxed);
+        }
         field(RAIN_FX_OVERRIDE).store((-1.0f32).to_bits(), Ordering::Relaxed);
         (image, site)
     }
@@ -1689,10 +1756,16 @@ mod tests {
         field(NEXT_TYPE_IDX).store(17, Ordering::Relaxed);
         tick(&mut state, false); // The wet record has zero weight.
         field(INTERP).store(0.5f32.to_bits(), Ordering::Relaxed);
-        for owner in [field(site.globals.on_mission_flag), &manager[1]] {
-            owner.store(1, Ordering::Relaxed);
+        // A mission with its own weather (here frozen), then a cutscene preset.
+        let (mission, freeze) = (field(site.globals.on_mission_flag), field(site.globals.freeze_weather));
+        for owners in [&[mission, freeze][..], &[&manager[1]][..]] {
+            for owner in owners {
+                owner.store(1, Ordering::Relaxed);
+            }
             tick(&mut state, false);
-            owner.store(0, Ordering::Relaxed);
+            for owner in owners {
+                owner.store(0, Ordering::Relaxed);
+            }
         }
         world.dry[PRESET_RAIN / 4].store(0.5f32.to_bits(), Ordering::Relaxed);
         tick(&mut state, false);
@@ -1758,15 +1831,30 @@ mod tests {
             unsafe { tick_at(&site, state, enabled) };
             assert_eq!(REGION_PROBES.get(), 0);
         };
-        for owner in [field(site.globals.on_mission_flag), &managers[0][1]] {
+        // A mission that leaves the weather alone keeps the falling drops.
+        let mission = field(site.globals.on_mission_flag);
+        mission.store(1, Ordering::Relaxed);
+        for _ in 0..8 {
+            tick(&mut state, true);
             assert!(state.patches.iter().any(Option::is_some));
-            owner.store(1, Ordering::Relaxed);
+            assert!(state.fx.is_some());
+        }
+        mission.store(0, Ordering::Relaxed);
+        // One with its own weather (here frozen) and a cutscene preset own it.
+        let freeze = field(site.globals.freeze_weather);
+        for owners in [&[mission, freeze][..], &[&managers[0][1]][..]] {
+            assert!(state.patches.iter().any(Option::is_some));
+            for owner in owners {
+                owner.store(1, Ordering::Relaxed);
+            }
             for _ in 0..8 {
                 tick(&mut state, true);
                 assert_eq!(state.patches, [None; 2]);
                 assert!(state.fx.is_none());
             }
-            owner.store(0, Ordering::Relaxed);
+            for owner in owners {
+                owner.store(0, Ordering::Relaxed);
+            }
             tick(&mut state, true);
         }
 

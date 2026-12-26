@@ -3,32 +3,24 @@
 //!
 //! Ported from the community fix by sov87
 //! (<https://github.com/sov87/larp-weather-fix>, commit 4a675df,
-//! GPL-3.0-or-later), whose own patch targets `larp-dilih` `rel/1.2.2`, with
-//! the scripted-weather, mission/preset and weather-mutex follow-ups of
-//! larp-more-better v0.7.0 (GPL-3.0-or-later); the
+//! GPL-3.0-or-later), whose own patch targets `larp-dilih` `rel/1.2.2`; the
 //! hooks here are rebased onto this tree's build table.
 //!
 //! All seasonal weather equivalences and cycle/subseason hashes are discovered
 //! at runtime from the title's own loaded in-memory `SetEntry` / `CycleEntry` /
 //! `DayPattern` tables — no title data tables or asset strings are embedded.
 //!
-//! On by default: the fixes are installed unless `LARP_WEATHER_FIX` is `0`,
-//! `off`, `false` or `no`, and only when this build has a weather hook table
-//! (`larp_game::hooks::Hooks::weather`). They are not installed, and no state
-//! of theirs is armed, otherwise.
-//!
-//! What a script leaves behind (a lock, an override, a blend that no longer
-//! moves) ends after some free roam, whatever type it holds, unless a script
-//! sets it again at once. `LARP_WEATHER_LOCK_LIMIT=0` keeps those outside the
-//! seasons' schedules for ever, as up to 0.5.2. The log names each change of
-//! the weather and what made it, and tells what holds the weather when it
-//! stands still.
+//! Opt-in: the fixes are installed only when `LARP_WEATHER_FIX=1` and this
+//! build has a weather hook table (`larp_game::hooks::Hooks::weather`). They
+//! are not installed, and no state of theirs is armed, otherwise.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use larp_game::hooks::{Function, Weather};
+
+mod climate;
 
 const MAX_WEATHER_TYPES: usize = 256;
 const MAX_SUBSEASONS: usize = 8;
@@ -36,33 +28,16 @@ const MAX_SUBSEASONS: usize = 8;
 const POST_MISSION_GRACE_SEC: f32 = 15.0;
 const POST_SAVE_GRACE_SEC: f32 = 30.0;
 const FREEROAM_TIMEOUT_SEC: f32 = 120.0;
-/// A hold the seasons do not know: a lock on one of the base types scripts name (sunny, clouds,
-/// rain), or an override or a blend that has not moved.
-const IDLE_SCRIPT_SEC: f32 = 600.0;
-/// Weather only the story brings (a hurricane). The story may want it in free roam, so it gets
-/// much longer: 48 minutes, and less if it was there before the last mission ended (counted anew
-/// from the end of each mission).
-const STORY_SEC: f32 = 2880.0;
-const STORY_AFTER_MISSION_SEC: f32 = 600.0;
-/// A hold that is back this soon after its release belongs to a script that still runs.
-const SET_AGAIN_WINDOW: Duration = Duration::from_secs(10);
-/// A new type counts as a change of the weather once it has stayed this long.
-const SETTLED_SEC: f32 = 3.0;
-/// When the log first tells why the weather stands still; the next times after twice as long.
-const STANDS_STILL_SEC: f32 = 1200.0;
 const RECENT_WINDOW: Duration = Duration::from_secs(600);
 const CLOCK_RUNNING_WINDOW: Duration = Duration::from_secs(5);
 
-struct At {
+pub(super) struct At {
     w: Weather,
     base: usize,
+    is_1021: bool,
 }
 
 static AT: OnceLock<At> = OnceLock::new();
-
-pub fn installed() -> bool {
-    AT.get().is_some()
-}
 
 fn at() -> &'static At {
     AT.get().expect("weather hooks installed before title runs")
@@ -86,22 +61,6 @@ struct RuntimeSeasonMap {
     b_to_a: [i16; MAX_WEATHER_TYPES],
     /// Seasonal (`arr_b`) index for `(generic_idx, subseason_rank)`, or `-1`.
     a_to_b: [[i16; MAX_SUBSEASONS]; MAX_WEATHER_TYPES],
-    /// Whether a weather type appears in any of the four seasonal schedules (`arr_a` or `arr_b`).
-    in_schedule: [bool; MAX_WEATHER_TYPES],
-    /// True once at least one seasonal `DayPattern` entry populated `in_schedule`.
-    any_populated: bool,
-}
-
-impl RuntimeSeasonMap {
-    /// Returns true when `type_idx` is a valid weather type absent from all four
-    /// normal seasonal schedules (e.g. scripted hurricane / chapter weather).
-    fn is_scripted_only_weather(&self, type_idx: i32) -> bool {
-        if !self.any_populated || type_idx < 0 {
-            return false;
-        }
-        let idx = type_idx as usize;
-        idx < MAX_WEATHER_TYPES && !self.in_schedule[idx]
-    }
 }
 
 static SEASON_MAP: OnceLock<RuntimeSeasonMap> = OnceLock::new();
@@ -111,140 +70,880 @@ static DAY0_WRAPS_FIXED: AtomicU32 = AtomicU32::new(0);
 
 // Game-thread state.
 static PENDING_SEASON_SYNC: AtomicBool = AtomicBool::new(true);
-/// Tracks a weather type whose overtime persistence was explicitly cancelled via
-/// `CLEAR_WEATHER_TYPE_PERSIST` mid-transition, or `-1` when none was cleared.
-static EXPLICIT_OVER_CLEAR: AtomicI32 = AtomicI32::new(-1);
+static SEASON_TABLE_LOGGED: AtomicBool = AtomicBool::new(false);
+/// An override ran this session (or vanilla was chosen on purpose and a save came
+/// in, which may hold an overridden season): the story mode takes the story's
+/// season back once, in either direction.
+static RETURN_TO_STORY: AtomicBool = AtomicBool::new(false);
+/// A save was loaded (or the session started) since vanilla last looked at it.
+static STORY_RECHECK: AtomicBool = AtomicBool::new(true);
+/// In-game hour (hours since 1970) last reported by the hourly debug diagnostic
+/// (`i32::MIN`: none yet).
+static LAST_DIAG_HOUR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(i32::MIN);
+/// Set once a season override asked for a rank this build's table does not have.
+static MISSING_RANK_WARNED: AtomicBool = AtomicBool::new(false);
+/// Set after a season switch so the next tick reports the new season's day.
+static DIAG_AFTER_SWITCH: AtomicBool = AtomicBool::new(false);
 
-/// What a script holds the weather with. The blend carries how far it is (bits of the f32), so
-/// that one a running script moves is never the same twice.
-#[derive(Clone, Copy, PartialEq, Debug)]
-struct Hold {
-    force: i32,
-    frozen: u8,
-    override_type: i32,
-    blend: Option<(i32, i32, u32)>,
+/// Season override: what `LARP_WEATHER_SEASON` asks for (needs `LARP_WEATHER_FIX=1`);
+/// the F10 menu's Weather: seasons, when set, wins (see `season_mode`).
+///
+/// - unset: `florida` (unless the F10 menu says otherwise);
+/// - `vanilla` / `story` / invalid: the original behaviour (seasons follow the story,
+///   forward only), after one return to the story's season (see `RETURN_TO_STORY`);
+/// - `0`..=`7`: hold exactly that season (moves back as well as forward);
+/// - `florida`: like `random`, but each next season is mostly a neighbouring one, and
+///   `LARP_WEATHER_RAIN` (or the F10 rain chance) sets how often it is a wet one;
+/// - `year`: a compressed calendar year, seasons in calendar order with their real
+///   relative lengths, one year every `LARP_WEATHER_YEAR_DAYS` in-game days (24);
+/// - `random`: a new season every `LARP_WEATHER_SEASON_DAYS` in-game days (default 2),
+///   switched at 06:00, drawn from a shuffled bag so every season comes up before any
+///   repeats; the bag is weighted towards the wet seasons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeasonMode {
+    Story,
+    Fixed(i32),
+    /// A new season every `days` days, drawn from `bag` (see `SeasonBag`).
+    Random { days: i32, bag: SeasonBag },
+    /// A compressed calendar year: the seasons in calendar order, each lasting as
+    /// long (relative to the others) as it does in the real year, one year every
+    /// `year_days` in-game days.
+    Year { year_days: i32 },
 }
 
-impl Hold {
-    const NONE: Self = Self { force: -1, frozen: 0, override_type: -1, blend: None };
+/// Which seasons the random modes draw from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeasonBag {
+    /// `florida`: the next season is mostly a neighbouring one, weighted by the rain
+    /// chance (the F10 menu's, else `LARP_WEATHER_RAIN`), see [`florida_weights`].
+    Florida,
+    /// `random`: every season, weighted towards rain, from a shuffled bag.
+    Mixed,
 }
 
-/// For how long the same hold has stood in free roam.
-struct HoldWatch {
-    hold: Hold,
-    began: Option<Instant>,
-    sec: f32,
-    released: Option<(Hold, Instant)>,
-    /// A hold that was set again right after its release, and when it was last there.
-    kept: Option<(Hold, Instant)>,
-}
-
-impl Default for HoldWatch {
-    fn default() -> Self {
-        Self { hold: Hold::NONE, began: None, sec: 0.0, released: None, kept: None }
+/// The rain chance `LARP_WEATHER_RAIN` gives: `low`, `normal`, `high`, or a
+/// percentage (`40`, `40%`). Unset or unreadable: `normal`.
+fn parse_rain_chance(value: Option<&str>) -> f32 {
+    let Some(v) = value.map(|v| v.trim().to_ascii_lowercase()) else { return RAIN_NORMAL };
+    match v.as_str() {
+        "low" => RAIN_LOW,
+        "normal" => RAIN_NORMAL,
+        "high" => RAIN_HIGH,
+        t => t
+            .trim_end_matches('%')
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|p| (0.0..=100.0).contains(p))
+            .map_or(RAIN_NORMAL, |p| p / 100.0),
     }
 }
 
-impl HoldWatch {
-    /// Notes this tick's hold, wanted or not, so that its age is known when a mission ends.
-    fn see(&mut self, hold: Hold, now: Instant) {
-        if hold != self.hold {
-            self.hold = hold;
-            self.began = Some(now);
-            self.sec = 0.0;
-        }
-        if let Some((old, at)) = self.released {
-            let soon = now.saturating_duration_since(at) < SET_AGAIN_WINDOW;
-            if soon && hold == old {
-                self.kept = Some((old, now));
-                tracing::info!("weather: a running script set {hold:?} again after its release; left alone");
-            }
-            if !soon || hold == old {
-                self.released = None;
-            }
-        }
-        if let Some((old, last)) = &mut self.kept {
-            if *old == hold {
-                *last = now;
-            } else if now.saturating_duration_since(*last) >= SET_AGAIN_WINDOW {
-                self.kept = None;
-            }
-        }
-    }
+const RAIN_LOW: f32 = 0.20;
+const RAIN_NORMAL: f32 = 0.35;
+const RAIN_HIGH: f32 = 0.55;
 
-    /// Whether the hold was there already at that time.
-    fn there_at(&self, at: Option<Instant>) -> bool {
-        matches!((self.began, at), (Some(began), Some(at)) if began <= at)
-    }
+/// The rain chance now: the F10 menu's when it is set, else `LARP_WEATHER_RAIN`.
+fn rain_chance() -> f32 {
+    static ENV: OnceLock<f32> = OnceLock::new();
+    larp_hle::settings::rain_chance()
+        .unwrap_or_else(|| *ENV.get_or_init(|| parse_rain_chance(std::env::var("LARP_WEATHER_RAIN").ok().as_deref())))
+}
 
-    /// Counts this tick; true once the hold has stood for `limit` (`None`: it has an owner).
-    fn outlasted(&mut self, limit: Option<f32>, clock_running: bool, dt: f32) -> bool {
-        let Some(limit) = limit.filter(|_| self.kept.is_none()) else {
-            self.sec = 0.0;
-            return false;
+/// How the dry seasons share what the rain chance leaves: the shoulder seasons
+/// (4: late spring, 7: late October) most, then spring (3), then winter (0 to 2).
+const DRY_WEIGHT: [f32; MAX_SUBSEASONS] = [0.6, 0.6, 0.6, 0.8, 1.0, 0.0, 0.0, 1.0];
+/// At a rain chance of 0: the dry winter months alone (0 to 2, mid-December to
+/// March), none of the shoulder seasons whose days can bring a shower.
+const DRY_WINTER: [f32; MAX_SUBSEASONS] = [0.6, 0.6, 0.6, 0.0, 0.0, 0.0, 0.0, 0.0];
+const WET_RANKS: [usize; 2] = [5, 6];
+
+/// How much more likely a season this far round the year is (ranks run in
+/// calendar order, 7 wraps to 0): mostly the next or previous one.
+const NEAR: [f32; 5] = [0.0, 1.0, 0.3, 0.08, 0.03];
+
+/// All eight seasons allowed (bit = rank).
+const ALL_SEASONS: u8 = 0xFF;
+
+/// The weight of every rank as the next season after `from` with rain chance
+/// `chance` (0 to 1), among the seasons `allowed` (bit = rank; the F10 season
+/// switches). `neighbours`: weight by distance round the year too (the first
+/// season after loading does not). `from` itself never comes next. Without an
+/// allowed wet season the chance goes to the dry ones, and the other way round.
+fn florida_weights(from: i32, chance: f32, neighbours: bool, allowed: u8) -> [f32; MAX_SUBSEASONS] {
+    let allowed = if allowed == 0 { ALL_SEASONS } else { allowed };
+    let ok = |rank: usize| allowed & (1 << rank) != 0;
+    let masked = |table: &[f32; MAX_SUBSEASONS]| {
+        let mut d = *table;
+        for (rank, v) in d.iter_mut().enumerate() {
+            if !ok(rank) || WET_RANKS.contains(&rank) {
+                *v = 0.0;
+            }
+        }
+        d
+    };
+    let mut chance = chance.clamp(0.0, 1.0);
+    let mut dry = masked(if chance <= 0.0 { &DRY_WINTER } else { &DRY_WEIGHT });
+    if dry.iter().sum::<f32>() <= 0.0 {
+        dry = masked(&DRY_WEIGHT);
+    }
+    let dry_total: f32 = dry.iter().sum();
+    let wet_count = WET_RANKS.iter().filter(|&&r| ok(r)).count();
+    if wet_count == 0 {
+        chance = 0.0;
+    } else if dry_total <= 0.0 {
+        chance = 1.0;
+    }
+    let mut w = [0.0f32; MAX_SUBSEASONS];
+    for (rank, slot) in w.iter_mut().enumerate() {
+        let base = if !ok(rank) {
+            0.0
+        } else if WET_RANKS.contains(&rank) {
+            chance / wet_count as f32
+        } else if dry_total > 0.0 {
+            (1.0 - chance) * dry[rank] / dry_total
+        } else {
+            0.0
         };
-        if !clock_running {
-            return false;
-        }
-        self.sec += dt;
-        if self.sec < limit {
-            return false;
-        }
-        self.sec = 0.0;
-        true
+        let dist = {
+            let d = (rank as i32 - from).rem_euclid(MAX_SUBSEASONS as i32);
+            d.min(MAX_SUBSEASONS as i32 - d) as usize
+        };
+        let near = if neighbours { NEAR[dist.min(NEAR.len() - 1)] } else { f32::from(u8::from(dist != 0)) };
+        *slot = if rank as i32 == from { 0.0 } else { base * near };
     }
-
-    /// This tick's hold is released and gone.
-    fn let_go(&mut self, now: Instant) {
-        self.released = Some((self.hold, now));
-    }
+    w
 }
 
-/// The weather on screen, followed for the log.
-#[derive(Default)]
-struct WeatherLog {
-    /// The type the log named last; none after a start or a load.
-    shown: Option<i32>,
-    coming: i32,
-    settled: f32,
-    /// How long it has been on screen, and how much of that in free roam with a running clock.
-    stood: f32,
-    roamed: f32,
-    noted: f32,
-}
+/// In-game days per compressed calendar year unless `LARP_WEATHER_YEAR_DAYS` says
+/// otherwise. At 24, the wet season (late June to late October) lasts about 8 days.
+const DEFAULT_YEAR_DAYS: i32 = 24;
+/// Day of year at which the compressed year starts when the title's table has no
+/// rank 0 (Dec 15, where rank 0, the dry season the story begins in, starts in build
+/// b99f876b). Normally the year starts where the loaded table says rank 0 starts.
+const FALLBACK_YEAR_START_DOY: i32 = 349;
 
-#[derive(PartialEq, Debug)]
-enum Note {
-    Changed { from: Option<i32>, stood: f32 },
-    StandsStill { stood: f32, roamed: f32 },
-}
-
-impl WeatherLog {
-    fn step(&mut self, on_screen: i32, free_roam: bool, dt: f32) -> Option<Note> {
-        self.stood += dt;
-        if free_roam {
-            self.roamed += dt;
+/// The rank whose season covers `doy` (0..365), given each rank's starting day of
+/// year as the title's table has it. Seasons wrap round the end of the year.
+fn rank_for_doy(starts: &[i32], doy: i32) -> i32 {
+    // The season with the latest start at or before `doy`; if none, the one with the
+    // latest start overall (it runs over New Year).
+    let mut best: Option<(i32, usize)> = None;
+    let mut latest: Option<(i32, usize)> = None;
+    for (rank, &start) in starts.iter().enumerate() {
+        if start < 0 {
+            continue;
         }
-        if self.shown == Some(on_screen) {
-            self.settled = 0.0;
-            let due = if self.noted == 0.0 { STANDS_STILL_SEC } else { self.noted * 2.0 };
-            if self.stood < due {
-                return None;
+        if latest.is_none_or(|(s, _)| start > s) {
+            latest = Some((start, rank));
+        }
+        if start <= doy && best.is_none_or(|(s, _)| start > s) {
+            best = Some((start, rank));
+        }
+    }
+    best.or(latest).map_or(0, |(_, r)| r as i32)
+}
+
+/// Day of year the compressed year has reached on `weather_day`, for a year that
+/// starts on day of year `start_doy` (rank 0's start in the title's table).
+fn florida_doy(weather_day: i32, year_days: i32, start_doy: i32) -> i32 {
+    let y = year_days.max(1);
+    let pos = weather_day.rem_euclid(y);
+    (start_doy.rem_euclid(365) + pos * 365 / y) % 365
+}
+
+/// Starting day of year of every rank (`ci * 2 + si`) in the title's loaded weather
+/// table; -1 for a rank the table does not have.
+unsafe fn season_starts(t: &At) -> [i32; MAX_SUBSEASONS] {
+    let mut starts = [-1i32; MAX_SUBSEASONS];
+    unsafe {
+        let g = &t.w.globals;
+        let set_count = usize::from(get::<u16>(t.g(g.weather_set_count)));
+        let sets = get::<*const SetEntry>(t.g(g.weather_sets_ptr));
+        if sets.is_null() {
+            return starts;
+        }
+        for ci in 0..set_count {
+            let set = *sets.add(ci);
+            if set.cycles.is_null() {
+                continue;
             }
-            self.noted = due;
-            return Some(Note::StandsStill { stood: self.stood, roamed: self.roamed });
+            for si in 0..usize::from(set.count) {
+                let rank = ci * 2 + si;
+                if rank < MAX_SUBSEASONS {
+                    starts[rank] = (*set.cycles.add(si)).day_of_year;
+                }
+            }
         }
-        if self.coming != on_screen {
-            self.coming = on_screen;
-            self.settled = 0.0;
+    }
+    starts
+}
+
+fn parse_season_mode(value: Option<&str>, days: Option<&str>) -> SeasonMode {
+    let Some(v) = value.map(str::trim) else { return SeasonMode::Story };
+    if v.eq_ignore_ascii_case("year") || v.eq_ignore_ascii_case("calendar") {
+        let year_days = days
+            .map(str::trim)
+            .and_then(|d| d.parse::<i32>().ok())
+            .filter(|d| (8..=365).contains(d))
+            .unwrap_or(DEFAULT_YEAR_DAYS);
+        return SeasonMode::Year { year_days };
+    }
+    let bag = if v.eq_ignore_ascii_case("florida") {
+        Some(SeasonBag::Florida)
+    } else if v.eq_ignore_ascii_case("random") {
+        Some(SeasonBag::Mixed)
+    } else {
+        None
+    };
+    if let Some(bag) = bag {
+        let days = days
+            .map(str::trim)
+            .and_then(|d| d.parse::<i32>().ok())
+            .filter(|d| (1..=30).contains(d))
+            .unwrap_or(DEFAULT_SEASON_DAYS);
+        return SeasonMode::Random { days, bag };
+    }
+    match v.parse::<i32>() {
+        Ok(r) if (0..MAX_SUBSEASONS as i32).contains(&r) => SeasonMode::Fixed(r),
+        _ => SeasonMode::Story,
+    }
+}
+
+fn season_mode() -> SeasonMode {
+    static ENV: OnceLock<SeasonMode> = OnceLock::new();
+    let env = *ENV.get_or_init(|| {
+        let value = std::env::var("LARP_WEATHER_SEASON").ok();
+        let is_year = value
+            .as_deref()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("year") || v.trim().eq_ignore_ascii_case("calendar"));
+        let days = std::env::var(if is_year { "LARP_WEATHER_YEAR_DAYS" } else { "LARP_WEATHER_SEASON_DAYS" }).ok();
+        parse_season_mode(value.as_deref(), days.as_deref())
+    });
+    // The F10 menu's choices win when they are set; else the environment's
+    // (or the default).
+    let days = match env {
+        SeasonMode::Random { days, .. } => days,
+        _ => DEFAULT_SEASON_DAYS,
+    };
+    // The F10 season length wins over the environment's.
+    let days = larp_hle::settings::season_days().unwrap_or(days);
+    let env = match env {
+        SeasonMode::Random { bag, .. } => SeasonMode::Random { days, bag },
+        other => other,
+    };
+    // Nothing chosen anywhere (no F10 choice, no `LARP_WEATHER_SEASON`): florida
+    // overhaul. An explicit `vanilla` / `story` (or an F10 vanilla) keeps the story's.
+    static ENV_SET: OnceLock<bool> = OnceLock::new();
+    let env_set = *ENV_SET.get_or_init(|| std::env::var("LARP_WEATHER_SEASON").is_ok_and(|v| !v.trim().is_empty()));
+    let env = if env_set { env } else { SeasonMode::Random { days, bag: SeasonBag::Florida } };
+    match larp_hle::settings::weather_seasons() {
+        Some(1) => SeasonMode::Story,
+        Some(2) => SeasonMode::Random { days, bag: SeasonBag::Florida },
+        Some(3) => SeasonMode::Random { days, bag: SeasonBag::Mixed },
+        _ => env,
+    }
+}
+
+/// Whether the Florida overhaul is the season mode now: the menu's, else the
+/// environment's, else the default.
+pub(crate) fn florida_mode() -> bool {
+    matches!(season_mode(), SeasonMode::Random { bag: SeasonBag::Florida, .. })
+}
+
+/// Whether vanilla was chosen on purpose: in F10, or `LARP_WEATHER_SEASON` set to
+/// `vanilla` / `story`. (Vanilla for another reason, an unreadable value, does not
+/// move the season back.)
+fn vanilla_chosen() -> bool {
+    static ENV: OnceLock<bool> = OnceLock::new();
+    larp_hle::settings::weather_seasons() == Some(1)
+        || *ENV.get_or_init(|| {
+            std::env::var("LARP_WEATHER_SEASON").is_ok_and(|v| {
+                let v = v.trim();
+                v.eq_ignore_ascii_case("vanilla") || v.eq_ignore_ascii_case("story")
+            })
+        })
+}
+
+/// What F10 changed since the last call (nothing on the first): `.0` the
+/// season mode or the shuffle choice (a new season now), `.1` the seasons
+/// switched on or off or given a chance (a new season only if the current one is now off). A new
+/// rainy season chance counts from the next change on.
+fn menu_choice_changed() -> (bool, bool) {
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    let mode = u64::from(larp_hle::settings::weather_seasons().unwrap_or(0));
+    let shuffles = u64::from(larp_hle::settings::season_shuffles());
+    // Three bits a season.
+    let seasons = (0..8).fold(0u64, |all, r| all << 3 | u64::from(larp_hle::settings::season(r)));
+    let key = (mode << 32) | (seasons << 8) | shuffles;
+    let last = LAST.swap(key, Ordering::AcqRel);
+    if last == u64::MAX {
+        return (false, false);
+    }
+    let draw = (last >> 32) != (key >> 32) || (last & 0xFF) != (key & 0xFF);
+    let mask = ((last >> 8) & 0xFF_FFFF) != ((key >> 8) & 0xFF_FFFF);
+    (draw, mask)
+}
+
+/// The fix's name for the F10 line, when the weather fix is in.
+pub(crate) fn fix_version() -> Option<&'static str> {
+    AT.get().map(|_| climate::VERSION)
+}
+
+/// The F10 line's part for the extras (rain length, day and night, hurricanes),
+/// empty without the weather fix or when all are as the game.
+pub(crate) fn fix_extras() -> String {
+    if AT.get().is_some() { climate::status() } else { String::new() }
+}
+
+/// Hour of the in-game day at which a random season change happens.
+const SEASON_CHANGE_HOUR: i32 = 6;
+/// The random bag, weighted towards rain: the wet-season ranks (5: late June,
+/// 6: September) three times each, late spring (4) twice, every other season once.
+/// Nearly half the draws are a wet season.
+const SEASON_BAG: [i32; 13] = [0, 1, 2, 3, 4, 4, 5, 5, 5, 6, 6, 6, 7];
+/// Days each random season lasts unless `LARP_WEATHER_SEASON_DAYS` says otherwise:
+/// long enough for the weather to build up to rain before the next season.
+const DEFAULT_SEASON_DAYS: i32 = 2;
+
+/// A new in-game day must hold this long (real time) before it counts. The clock can
+/// flicker between two days for a moment (around the change hour, while loading or
+/// sleeping); without this every flicker would draw a new season.
+const SEASON_DAY_SETTLE: Duration = Duration::from_secs(5);
+
+/// How [`SeasonPlan::wanted`] picks the next season.
+#[derive(Clone, Copy)]
+enum Chooser {
+    /// From a shuffled bag of these ranks.
+    Bag(&'static [i32]),
+    /// Any season but the current one, by this rain chance alone (no pull to the
+    /// neighbours): `random` once the F10 rain chance is set.
+    Jump(f32),
+    /// The Florida way, with this rain chance.
+    Florida(f32),
+}
+
+/// A season with the in-game day it was drawn on and the mode that drew it: kept in a
+/// file beside the mod, so that a restart of the game does not draw a new one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeptSeason {
+    rank: i32,
+    day: i32,
+    bag: SeasonBag,
+}
+
+impl KeptSeason {
+    fn text(self) -> String {
+        format!(
+            "; Dynamic Weather & Seasons: the season now, for the next start. Safe to delete.\r\nseason = {}\r\nday = {}\r\nmode = {:?}\r\n",
+            self.rank, self.day, self.bag
+        )
+    }
+
+    fn read(text: &str) -> Option<Self> {
+        let get = |key: &str| {
+            text.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == key).map(|(_, v)| v.trim())
+        };
+        let bag = match get("mode")? {
+            "Florida" => SeasonBag::Florida,
+            "Mixed" => SeasonBag::Mixed,
+            _ => return None,
+        };
+        let rank = get("season")?.parse().ok().filter(|r| (0..MAX_SUBSEASONS as i32).contains(r))?;
+        Some(Self { rank, day: get("day")?.parse().ok()?, bag })
+    }
+}
+
+static KEPT_FILE: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// Takes the season of the last session from `path`, and keeps it there from now on.
+pub(crate) fn keep_season_in(path: std::path::PathBuf) {
+    let kept = std::fs::read_to_string(&path).ok().and_then(|text| KeptSeason::read(&text));
+    if let Ok(mut plan) = season_plan().lock() {
+        plan.kept = kept;
+    }
+    let _ = KEPT_FILE.set(path);
+}
+
+/// Not on the title's thread: a slow disk would be a hitch.
+fn keep_season(kept: KeptSeason) {
+    let Some(path) = KEPT_FILE.get() else { return };
+    let _ = std::thread::Builder::new().spawn(move || {
+        let tmp = path.with_extension("season.tmp");
+        if let Err(e) = std::fs::write(&tmp, kept.text()).and_then(|()| std::fs::rename(&tmp, path)) {
+            tracing::warn!("weather: the season is not kept: {e}");
         }
-        self.settled += dt;
-        if self.settled < SETTLED_SEC {
+    });
+}
+
+/// The first season of a session only waits for the clock to hold this long, so
+/// that it comes in with the loading.
+const FIRST_SEASON_SETTLE: Duration = Duration::from_secs(1);
+
+struct SeasonPlan {
+    /// The season held when the game was last closed, for the first draw.
+    kept: Option<KeptSeason>,
+    bag: Vec<i32>,
+    /// The seasons it may pick (bit = rank; the F10 season switches).
+    allowed: u8,
+    /// The seasons that come exactly this often, in 100.
+    shares: [Option<u32>; MAX_SUBSEASONS],
+    /// A shuffle or another choice asked for this draw: not the season now, if
+    /// there is another.
+    asked: bool,
+    current: i32,
+    last_day: i32,
+    rng: u64,
+    seen_day: i32,
+    seen_since: Option<Instant>,
+}
+
+impl SeasonPlan {
+    fn new(seed: u64) -> Self {
+        Self {
+            kept: None,
+            bag: Vec::new(),
+            allowed: ALL_SEASONS,
+            shares: [None; MAX_SUBSEASONS],
+            asked: false,
+            current: -1,
+            last_day: i32::MIN,
+            rng: seed | 1,
+            seen_day: i32::MIN,
+            seen_since: None,
+        }
+    }
+
+    fn next_u32(&mut self) -> u32 {
+        // xorshift64*
+        let mut x = self.rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng = x;
+        (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 32) as u32
+    }
+
+    /// Refills the bag in an order with no season twice in a row, and whose first
+    /// draw (the bag's last element) differs from `avoid`.
+    fn refill(&mut self, avoid: i32, source: &[i32]) {
+        let mut bag = source.to_vec();
+        for _ in 0..200 {
+            for i in (1..bag.len()).rev() {
+                let j = (self.next_u32() as usize) % (i + 1);
+                bag.swap(i, j);
+            }
+            let no_pairs = bag.windows(2).all(|w| w[0] != w[1]);
+            if no_pairs && bag.last() != Some(&avoid) {
+                break;
+            }
+        }
+        self.bag = bag;
+    }
+
+    fn draw(&mut self, avoid: i32, source: &[i32]) -> i32 {
+        // Drop what was switched off since the bag was filled.
+        let allowed = self.allowed;
+        self.bag.retain(|&r| allowed & (1 << (r & 7)) != 0);
+        if self.bag.is_empty() {
+            // Only the allowed seasons (all of them if that leaves none).
+            let allowed: Vec<i32> = source.iter().copied().filter(|&r| self.allowed & (1 << (r & 7)) != 0).collect();
+            let from = if allowed.is_empty() { source.to_vec() } else { allowed };
+            self.refill(avoid, &from);
+        }
+        self.bag.pop().unwrap_or(0)
+    }
+
+    /// The next Florida season after `from` (the first after loading when
+    /// `first`): one rank drawn by [`florida_weights`].
+    fn florida_next(&mut self, from: i32, chance: f32, first: bool) -> i32 {
+        let w = florida_weights(from, chance, !first, self.allowed);
+        let total: f32 = w.iter().sum();
+        if total <= 0.0 {
+            return self.draw(from, &SEASON_BAG);
+        }
+        let mut x = (self.next_u32() as f32 / u32::MAX as f32) * total;
+        for (rank, &wi) in w.iter().enumerate() {
+            if wi <= 0.0 {
+                continue;
+            }
+            if x < wi {
+                return rank as i32;
+            }
+            x -= wi;
+        }
+        w.iter().rposition(|&wi| wi > 0.0).map_or(0, |r| r as i32)
+    }
+
+    /// Right after the first draw of a session: the season of the last one in its place,
+    /// while its days last. Not for an older or a much later save, another mode, a season
+    /// switched off since, or a draw that was asked for.
+    fn kept_instead(&mut self, bag: SeasonBag, weather_day: i32, days: i32) -> Option<KeptSeason> {
+        let kept = self.kept.take()?;
+        let lasts = (-1..days).contains(&weather_day.saturating_sub(kept.day));
+        let on = self.allowed & (1 << kept.rank) != 0 && self.shares[kept.rank as usize] != Some(0);
+        if kept.bag != bag || !lasts || !on {
             return None;
         }
-        let note = Note::Changed { from: self.shown, stood: self.stood };
-        *self = Self { shown: Some(on_screen), ..Self::default() };
-        Some(note)
+        self.current = kept.rank;
+        self.last_day = kept.day.min(weather_day);
+        Some(kept)
+    }
+
+    /// Draws anew at the next call, as at the start of the game.
+    fn forget(&mut self) {
+        self.current = -1;
+        self.last_day = i32::MIN;
+    }
+
+    /// Draws anew at the next call (the F10 choices changed), as after loading.
+    fn redraw(&mut self) {
+        self.current = -1;
+        self.last_day = i32::MIN;
+        self.bag.clear();
+        self.asked = true;
+        self.kept = None;
+    }
+
+    /// One of the seasons with a chance of their own; `None`: the mode draws,
+    /// among the others.
+    fn share_next(&mut self, from: i32) -> Option<i32> {
+        let asked = std::mem::take(&mut self.asked);
+        if self.shares.iter().all(Option::is_none) {
+            return None;
+        }
+        let mut shares = self.shares.map(|s| s.unwrap_or(0));
+        // What is left of 100 goes to the others, if there are any.
+        let mut rest = 100u32.saturating_sub(shares.iter().sum());
+        if (0..8).all(|r| self.allowed & (1 << r) == 0 || self.shares[r].is_some()) {
+            rest = 0;
+        }
+        if asked && let Some(now) = usize::try_from(from).ok().filter(|&r| r < MAX_SUBSEASONS) {
+            let others = rest + shares.iter().enumerate().filter(|s| s.0 != now).map(|s| s.1).sum::<u32>();
+            if others > 0 {
+                shares[now] = 0;
+            }
+        }
+        let total = rest + shares.iter().sum::<u32>();
+        if total == 0 {
+            return None;
+        }
+        let mut x = self.next_u32() % total;
+        for (rank, &share) in shares.iter().enumerate() {
+            if x < share {
+                return Some(rank as i32);
+            }
+            x -= share;
+        }
+        None
+    }
+
+    /// The seasons the mode may draw: the allowed ones without a chance of their own.
+    fn others(&self) -> u8 {
+        let others = (0..8).filter(|&r| self.shares[r].is_none()).fold(0, |m, r| m | 1 << r) & self.allowed;
+        if others == 0 { self.allowed } else { others }
+    }
+
+    /// The season wanted on `weather_day` (days counted from the change hour), changing
+    /// every `days` days. Returns `(season, changed_now)`; `season` is -1 until the first
+    /// draw. A day counts only once it has held for `SEASON_DAY_SETTLE`; a draw happens
+    /// when `days` have passed, or when the day went back more than one (an older save).
+    fn wanted(
+        &mut self,
+        weather_day: i32,
+        days: i32,
+        cur_rank: i32,
+        now: Instant,
+        chooser: Chooser,
+        slept: bool,
+    ) -> (i32, bool) {
+        if weather_day != self.seen_day {
+            self.seen_day = weather_day;
+            self.seen_since = Some(now);
+        }
+        // After a sleep the new day is drawn at once: the change has to come on
+        // this tick, behind the black screen.
+        let settled = (slept && self.current >= 0)
+            || self.seen_since.is_some_and(|t0| {
+                let wait = if self.current < 0 { FIRST_SEASON_SETTLE } else { SEASON_DAY_SETTLE };
+                now.saturating_duration_since(t0) >= wait
+            });
+        if !settled {
+            return (self.current, false);
+        }
+        let due = self.current < 0
+            || weather_day < self.last_day.saturating_sub(1)
+            || weather_day.saturating_sub(self.last_day) >= days;
+        if due {
+            let first = self.current < 0;
+            let avoid = if first { cur_rank } else { self.current };
+            self.current = self.share_next(avoid).unwrap_or_else(|| {
+                let others = self.others();
+                let allowed = std::mem::replace(&mut self.allowed, others);
+                let next = match chooser {
+                    Chooser::Bag(source) => self.draw(avoid, source),
+                    Chooser::Jump(chance) => self.florida_next(avoid, chance, true),
+                    Chooser::Florida(chance) => self.florida_next(avoid, chance, first),
+                };
+                self.allowed = allowed;
+                next
+            });
+            self.last_day = weather_day;
+        } else if weather_day < self.last_day {
+            // Back by one day (e.g. the hour stepped back over the change hour): keep
+            // the season, and count the next change from here.
+            self.last_day = weather_day;
+        }
+        (self.current, due)
+    }
+}
+
+/// Bytes of the title's data (build 1.0.2.1) that are 0 outside and 1 while
+/// the player is inside a building (a vehicle does not count): found by
+/// comparing outside and indoor snapshots, then followed live through doors.
+const INDOORS: [usize; 4] = [0x76d_57b2, 0x926_e83c, 0x92d_ef65, 0x99a_ae18];
+
+/// Whether the player is inside a building: at least two of [`INDOORS`] say
+/// so (one odd byte alone does not). Not a season gate any more (windows show
+/// the sky); kept for later.
+///
+/// # Safety
+/// `base` is the mapped image of build 1.0.2.1.
+#[allow(dead_code)]
+unsafe fn indoors(base: usize) -> bool {
+    // SAFETY: bytes of the title's own data section, mapped for as long as it runs.
+    INDOORS.iter().filter(|&&rva| unsafe { *((base + rva) as *const u8) } == 1).count() >= 2
+}
+
+/// What [`SeasonGate::step`] goes by, read every tick.
+#[derive(Clone, Copy)]
+struct GateTick {
+    now: Instant,
+    /// The season wanted and the one the title has.
+    want: i32,
+    cur: i32,
+    /// Free roam with nothing holding the weather.
+    quiet: bool,
+    /// A choice in F10 changed on this tick.
+    chosen: bool,
+    /// The in-game time, in minutes since midnight.
+    minute: i32,
+    /// The clock jumped over the night on this very tick (a sleep, behind a
+    /// black screen of a moment).
+    slept: bool,
+    /// A sleep's change is still to come (the sleep delay): nothing else first.
+    waking: bool,
+}
+
+/// When a season may change. The light follows the season at once (its date
+/// moves the sun) and only the weather can fade, so a season waits for a moment
+/// when the jump is not seen: a load, a jump of the clock (sleep), inside a
+/// building, or the dead of night. A choice made in F10 does not wait.
+struct SeasonGate {
+    loaded: bool,
+    quiet_since_load: Option<Instant>,
+    chosen: bool,
+    last_cur: i32,
+    last_want: i32,
+    flipped_at: Option<Instant>,
+    waiting: bool,
+}
+
+/// How long after a load's first free tick a season may still change.
+const GATE_LOAD: Duration = Duration::from_secs(5);
+/// So long at most, if the season is still another one.
+const GATE_LOAD_MOST: Duration = Duration::from_secs(60);
+/// Not before this.
+const GATE_LOAD_FIRST: Duration = Duration::from_millis(1500);
+/// The same after the title put its own season back.
+const GATE_JUMP: Duration = Duration::from_secs(3);
+/// The dark of the night, when a season may change: 22:00 to 04:50 (his
+/// measure: from 05:00 the sky shows the change).
+const NIGHT_FROM: i32 = 22 * 60;
+const NIGHT_TO: i32 = 4 * 60 + 50;
+
+/// Whether `minute` (since midnight) is in the dark of the night.
+fn dark(minute: i32) -> bool {
+    minute >= NIGHT_FROM || minute < NIGHT_TO
+}
+
+/// The clock moving at least this far forward in one tick is a sleep (or a
+/// skip): the title sets it behind a black screen.
+const SLEEP_JUMP_SEC: i64 = 30 * 60;
+
+/// Whether a jump of the clock from `from` to `to` (seconds since 1970) is a
+/// sleep through the dark of the night: forward, long enough, and over at
+/// least one minute of 22:00 to 04:50.
+fn slept_through_night(from: i64, to: i64) -> bool {
+    if to - from < SLEEP_JUMP_SEC {
+        return false;
+    }
+    let (a, b) = (from.div_euclid(60), to.div_euclid(60));
+    (b - a) >= 24 * 60 || (a + 1..=b).any(|m| dark(m.rem_euclid(24 * 60) as i32))
+}
+
+impl SeasonGate {
+    const fn new() -> Self {
+        Self {
+            loaded: true,
+            quiet_since_load: None,
+            chosen: false,
+            last_cur: -1,
+            last_want: -1,
+            flipped_at: None,
+            waiting: false,
+        }
+    }
+
+    fn on_load(&mut self) {
+        *self = Self { chosen: self.chosen, ..Self::new() };
+    }
+
+    /// Why the season may change on this tick, if it may.
+    fn step(&mut self, k: GateTick) -> Option<&'static str> {
+        let within = |t: Option<Instant>, d: Duration| t.is_some_and(|t0| k.now.saturating_duration_since(t0) < d);
+        // The title left the season we held: its light has just jumped anyway.
+        if k.want == self.last_want && self.last_cur == k.want && k.cur != k.want {
+            self.flipped_at = Some(k.now);
+        }
+        self.last_cur = k.cur;
+        self.last_want = k.want;
+        self.chosen |= k.chosen;
+        if self.loaded && k.quiet {
+            let since = *self.quiet_since_load.get_or_insert(k.now);
+            let since = k.now.saturating_duration_since(since);
+            // Our own change is not over in that time where the title put its own back.
+            self.loaded = since < GATE_LOAD || (k.want != k.cur && since < GATE_LOAD_MOST);
+            // The title sets the save's season 0.6 s after the first tick (his log).
+            if since < GATE_LOAD_FIRST {
+                return None;
+            }
+        }
+        if k.want == k.cur {
+            self.chosen = false;
+            self.waiting = false;
+            return None;
+        }
+        if !k.quiet {
+            return None;
+        }
+        let why = if self.chosen {
+            GATE_CHOSEN
+        } else if self.loaded {
+            GATE_LOADED
+        } else if k.slept {
+            GATE_SLEPT
+        } else if k.waking {
+            return None;
+        } else if within(self.flipped_at, GATE_JUMP) {
+            "the title had put its own back"
+        } else if dark(k.minute) {
+            "at night"
+        } else {
+            if !self.waiting {
+                self.waiting = true;
+                tracing::info!(
+                    "weather: season rank {} waits for the night (22:00 to 04:50) or a load (now rank {})",
+                    k.want,
+                    k.cur
+                );
+            }
+            return None;
+        };
+        Some(why)
+    }
+}
+
+/// A save was loaded: a new season, if so chosen.
+static DRAW_BY_LOAD: AtomicBool = AtomicBool::new(false);
+
+/// [`SeasonGate::step`]'s reason for a choice made in F10.
+const GATE_CHOSEN: &str = "chosen in F10";
+/// And for the moment a save was loaded.
+const GATE_LOADED: &str = "after a load";
+/// And for a sleep through the night, on the tick the clock jumps.
+const GATE_SLEPT: &str = "slept through the night";
+
+/// Day debounce for the Florida year (same reason as in `SeasonPlan`).
+#[derive(Default)]
+struct FloridaSettle {
+    seen_day: Option<i32>,
+    seen_since: Option<Instant>,
+    day: Option<i32>,
+    last_logged: Option<(i32, i32)>,
+}
+
+impl FloridaSettle {
+    /// The last in-game day that held for `SEASON_DAY_SETTLE`, if any.
+    fn settled(&mut self, weather_day: i32, now: Instant, slept: bool) -> Option<i32> {
+        if self.seen_day != Some(weather_day) {
+            self.seen_day = Some(weather_day);
+            self.seen_since = Some(now);
+            if slept {
+                self.day = Some(weather_day);
+            }
+        }
+        if self
+            .seen_since
+            .is_some_and(|t0| now.saturating_duration_since(t0) >= SEASON_DAY_SETTLE)
+        {
+            self.day = Some(weather_day);
+        }
+        self.day
+    }
+}
+
+fn florida_settle() -> &'static Mutex<FloridaSettle> {
+    static F: OnceLock<Mutex<FloridaSettle>> = OnceLock::new();
+    F.get_or_init(|| Mutex::new(FloridaSettle::default()))
+}
+
+fn season_plan() -> &'static Mutex<SeasonPlan> {
+    static P: OnceLock<Mutex<SeasonPlan>> = OnceLock::new();
+    P.get_or_init(|| {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9e37_79b9_7f4a_7c15);
+        Mutex::new(SeasonPlan::new(seed ^ u64::from(std::process::id())))
+    })
+}
+
+/// Logs every weather set / cycle the title has loaded, once, so we can see
+/// which rank is which season (by day of year).
+unsafe fn log_season_table_once(t: &At, cur_ci: u32, cur_si: u32, story_rank: i32) {
+    if SEASON_TABLE_LOGGED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    unsafe {
+        let g = &t.w.globals;
+        let set_count = usize::from(get::<u16>(t.g(g.weather_set_count)));
+        let sets = get::<*const SetEntry>(t.g(g.weather_sets_ptr));
+        tracing::info!(
+            "weather: season override: season table: {set_count} set(s); current ({cur_ci}, {cur_si}) rank {}; story rank {story_rank}; mode {:?}",
+            cur_ci * 2 + cur_si,
+            season_mode()
+        );
+        if sets.is_null() {
+            return;
+        }
+        for ci in 0..set_count {
+            let set = *sets.add(ci);
+            if set.cycles.is_null() {
+                continue;
+            }
+            for si in 0..usize::from(set.count) {
+                let cyc = *set.cycles.add(si);
+                tracing::debug!(
+                    "weather: season override:   rank {} = ({ci}, {si}) set {:#010x} cycle {:#010x} DOY {} days {}",
+                    ci * 2 + si,
+                    set.hash,
+                    cyc.hash,
+                    cyc.day_of_year,
+                    cyc.count
+                );
+            }
+        }
     }
 }
 
@@ -257,8 +956,11 @@ struct WatchdogState {
     last_clock_sec_key: i32,
     last_clock_adv_at: Option<Instant>,
     last_tick_at: Option<Instant>,
-    hold: HoldWatch,
-    log: WeatherLog,
+    lock_accum_sec: f32,
+    tracked_lock_type: i32,
+    tracked_frozen: u8,
+    last_override_sync_at: Option<Instant>,
+    gate: SeasonGate,
 }
 
 impl Default for WatchdogState {
@@ -272,8 +974,11 @@ impl Default for WatchdogState {
             last_clock_sec_key: -1,
             last_clock_adv_at: None,
             last_tick_at: None,
-            hold: HoldWatch::default(),
-            log: WeatherLog::default(),
+            lock_accum_sec: 0.0,
+            tracked_lock_type: -2,
+            tracked_frozen: 0,
+            last_override_sync_at: None,
+            gate: SeasonGate::new(),
         }
     }
 }
@@ -290,7 +995,7 @@ fn watchdog() -> &'static Mutex<WatchdogState> {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct DateTime {
+pub(super) struct DateTime {
     weekday: i32,
     day: i32,    // 1..=31
     month: i32,  // 0..=11
@@ -379,6 +1084,58 @@ unsafe fn put<T>(addr: usize, value: T) {
     unsafe { (addr as *mut T).write_unaligned(value) }
 }
 
+/// Atomic 32-bit float load for globals shared with save callbacks (`time_offset`).
+///
+/// # Safety
+/// `addr` must point to live, readable memory for an `f32`.
+pub(super) unsafe fn get_f32_atomic(addr: usize) -> f32 {
+    if addr.is_multiple_of(core::mem::align_of::<AtomicU32>()) {
+        // SAFETY: aligned 4-byte global accessed atomically across threads.
+        f32::from_bits(unsafe { &*(addr as *const AtomicU32) }.load(Ordering::Acquire))
+    } else {
+        unsafe { get::<f32>(addr) }
+    }
+}
+
+/// Atomic 32-bit float store for globals shared with save callbacks (`time_offset`).
+///
+/// # Safety
+/// `addr` must point to live, writable memory for an `f32`.
+pub(super) unsafe fn put_f32_atomic(addr: usize, value: f32) {
+    if addr.is_multiple_of(core::mem::align_of::<AtomicU32>()) {
+        // SAFETY: aligned 4-byte global accessed atomically across threads.
+        unsafe { &*(addr as *const AtomicU32) }.store(value.to_bits(), Ordering::Release);
+    } else {
+        unsafe { put::<f32>(addr, value) };
+    }
+}
+
+/// Shifts `probe` forward by `day_off` days and `time_off` day-fraction without
+/// crossing back into 1969 before `1970-01-01`.
+///
+/// # Safety
+/// On the title's thread with a valid `DateTime`.
+pub(super) unsafe fn add_shifted_offset(t: &At, probe: &mut DateTime, day_off: i32, time_off: f32) {
+    unsafe {
+        if day_off != 0 {
+            t.add_days(probe, day_off);
+        }
+        let sec = if time_off.is_finite() { (time_off * 86_400.0).round() as i32 } else { 0 };
+        if sec != 0 {
+            let days_from_1970 = t.days_since_year(probe, 1970);
+            let day_sec = probe.hour * 3600 + probe.minute * 60 + probe.second;
+            if days_from_1970 > 0 || day_sec + sec >= 0 {
+                t.add_seconds(probe, sec);
+            } else {
+                probe.hour = 0;
+                probe.minute = 0;
+                probe.second = 0;
+                probe.ms = 0;
+            }
+        }
+    }
+}
+
 impl At {
     fn g(&self, rva: usize) -> usize {
         self.base + rva
@@ -393,11 +1150,8 @@ impl At {
         f(self.g(self.w.globals.script_mutex));
     }
 
-    unsafe fn unlock_mutex(&self) {
-        let f: extern "system" fn(usize) = unsafe { std::mem::transmute(self.f(self.w.calls.unlock_mutex)) };
-        f(self.g(self.w.globals.script_mutex));
-    }
-
+    /// The weather engine's own mutex, which the title holds whenever it changes the weather
+    /// globals (larp-more-better v0.7.0, GPL-3.0-or-later).
     unsafe fn lock_weather_mutex(&self) {
         let f: extern "system" fn(usize) = unsafe { std::mem::transmute(self.f(self.w.calls.lock_mutex)) };
         f(self.g(self.w.globals.weather_mutex));
@@ -406,6 +1160,11 @@ impl At {
     unsafe fn unlock_weather_mutex(&self) {
         let f: extern "system" fn(usize) = unsafe { std::mem::transmute(self.f(self.w.calls.unlock_mutex)) };
         f(self.g(self.w.globals.weather_mutex));
+    }
+
+    unsafe fn unlock_mutex(&self) {
+        let f: extern "system" fn(usize) = unsafe { std::mem::transmute(self.f(self.w.calls.unlock_mutex)) };
+        f(self.g(self.w.globals.script_mutex));
     }
 
     unsafe fn condition_is_active(&self, hash: u32) -> bool {
@@ -552,8 +1311,6 @@ unsafe fn ensure_season_map(t: &At) -> &'static RuntimeSeasonMap {
         let mut map = RuntimeSeasonMap {
             b_to_a: [-1; MAX_WEATHER_TYPES],
             a_to_b: [[-1; MAX_SUBSEASONS]; MAX_WEATHER_TYPES],
-            in_schedule: [false; MAX_WEATHER_TYPES],
-            any_populated: false,
         };
         let g = &t.w.globals;
         let set_count = unsafe { get::<u16>(t.g(g.weather_set_count)) }.min(4);
@@ -584,24 +1341,6 @@ unsafe fn ensure_season_map(t: &At) -> &'static RuntimeSeasonMap {
                         continue;
                     }
                     let pat = unsafe { *pats.add(pat_idx) };
-                    if !pat.arr_a.is_null() {
-                        for j in 0..usize::from(pat.count_a) {
-                            let a = unsafe { *pat.arr_a.add(j) } as usize;
-                            if a < MAX_WEATHER_TYPES {
-                                map.in_schedule[a] = true;
-                                map.any_populated = true;
-                            }
-                        }
-                    }
-                    if !pat.arr_b.is_null() {
-                        for j in 0..usize::from(pat.count_b) {
-                            let b = unsafe { *pat.arr_b.add(j) } as usize;
-                            if b < MAX_WEATHER_TYPES {
-                                map.in_schedule[b] = true;
-                                map.any_populated = true;
-                            }
-                        }
-                    }
                     if pat.arr_a.is_null() || pat.arr_b.is_null() {
                         continue;
                     }
@@ -623,308 +1362,6 @@ unsafe fn ensure_season_map(t: &At) -> &'static RuntimeSeasonMap {
         }
         map
     })
-}
-
-/// Whether only a script brings this type. No schedule has the base types (sunny, clouds, rain)
-/// that scripts name either: those are ordinary weather, and a lock on one is as much left over
-/// as a lock on a seasonal type.
-unsafe fn is_scripted_only_weather(t: &At, type_idx: i32) -> bool {
-    unsafe {
-        is_outside_schedules(t, type_idx)
-            && !(lock_limits() && type_kind(t, type_idx).is_some_and(is_everyday))
-    }
-}
-
-unsafe fn is_outside_schedules(t: &At, type_idx: i32) -> bool {
-    if type_idx < 0 || !unsafe { weather_tables_ready(t) } {
-        return false;
-    }
-    unsafe { ensure_season_map(t) }.is_scripted_only_weather(type_idx)
-}
-
-/// Kinds of weather by name hash: a word for the log, and whether only the story (or a trainer)
-/// brings it.
-const KINDS: [(u32, &str, bool); 23] = [
-    (0xF5A8_7B65, "high pressure", false),
-    (0x614A_1F91, "sunny", false),
-    (0x36A8_3D84, "clear", false),
-    (0x5974_E8E5, "misty", false),
-    (0xD61B_DE01, "fog", false),
-    (0x30FD_AF5C, "clouds", false),
-    (0xBB89_8D2D, "overcast", false),
-    (0x19D4_F1D9, "dark overcast", false),
-    // Two base types go by a name of their own: #6 (`dark_overcast`) and #16 (`am_overcast_light`);
-    // both names are from larp-more-better v0.8.0.
-    (0x27C5_E0D7, "dark overcast", false),
-    (0xCD48_9A71, "light overcast", false),
-    (0x995C_7F44, "drizzle", false),
-    (0xE726_79D5, "shower", false),
-    (0x031E_5073, "showers", false),
-    (0xE7CB_5783, "heavy shower", false),
-    (0x54A6_9840, "rain", false),
-    (0x7D71_0BF6, "heavy rain", false),
-    (0xB677_829F, "thunder", false),
-    (0x606D_FA69, "thunder and lightning", false),
-    (0x7C1C_4A13, "thunderstorm", false),
-    (0x75A9_E268, "hail", true),
-    (0xB17F_6111, "sandstorm", true),
-    (0x6515_D1FA, "tropical storm", true),
-    (0x320D_0951, "hurricane", true),
-];
-
-/// A kind not listed counts as the story's, so that nothing unknown is cut short.
-fn is_everyday(kind: u32) -> bool {
-    KINDS.iter().any(|&(hash, _, story)| hash == kind && !story)
-}
-
-/// The kind of a type (its name hash), from the type's record in the title's table; a base type
-/// is its own kind. `rain.rs` has the layout.
-unsafe fn type_kind(t: &At, type_idx: i32) -> Option<u32> {
-    const STRIDE: usize = 0x38;
-    const BASE_TYPES: i32 = 17;
-    let g = &t.w.globals;
-    let count = unsafe { get::<u32>(t.g(g.type_count)) };
-    let table = unsafe { get::<usize>(t.g(g.types_ptr)) };
-    if table == 0 || count > 512 || !u32::try_from(type_idx).is_ok_and(|i| i < count) {
-        return None;
-    }
-    record_kind(table + type_idx as usize * STRIDE, type_idx < BASE_TYPES)
-}
-
-/// `None` for a record that is not filled in yet. A load may rebuild the table, so Windows checks
-/// each address: a stale one must not end the game.
-fn record_kind(record: usize, base_type: bool) -> Option<u32> {
-    const KIND: usize = 0x30;
-    fn read<const N: usize>(address: usize) -> Option<[u8; N]> {
-        let mut bytes = [0; N];
-        crate::poolfix::image::read(address, &mut bytes).then_some(bytes)
-    }
-    let name = match usize::from_le_bytes(read(record + KIND)?) {
-        0 if base_type => record,
-        kind => kind,
-    };
-    read(name).map(u32::from_le_bytes)
-}
-
-/// A type as the log names it: `rain (#8)`.
-unsafe fn type_name(t: &At, type_idx: i32) -> String {
-    let kind = unsafe { type_kind(t, type_idx) }.unwrap_or(0);
-    match KINDS.iter().find(|k| k.0 == kind) {
-        Some((_, name, _)) => format!("{name} (#{type_idx})"),
-        None => format!("kind {kind:#010x} (#{type_idx})"),
-    }
-}
-
-#[inline]
-fn is_mission_or_preset_active(on_mission: u8, active_presets: u32) -> bool {
-    on_mission != 0 || active_presets > 0
-}
-
-/// Matches `FUN_142371b40`'s exact completion threshold.
-#[inline]
-fn overtime_will_complete(over_rem_ms: f32, dur_ms: f32, dt: f32) -> bool {
-    let next_rem = over_rem_ms - 1000.0 * dt;
-    let ratio = next_rem / dur_ms;
-    let interp = if ratio < 0.0 { 1.0 } else { 1.0 - ratio.min(1.0) };
-    interp >= 1.0
-}
-
-/// Whether an overtime transition started with `bPersist=0` (exposed by Fix 1)
-/// should still persist on completion because a mission, atmosphere preset, or
-/// scripted-only non-seasonal weather (e.g. hurricane) owns it and no script
-/// explicitly called `CLEAR_WEATHER_TYPE_PERSIST` mid-transition.
-#[inline]
-fn should_preserve_overtime_as_persist(
-    on_mission: u8,
-    active_presets: u32,
-    rel_pending: u8,
-    pers_before: u8,
-    over_type: i32,
-    is_scripted_only: bool,
-    explicitly_cleared: bool,
-) -> bool {
-    rel_pending == 0
-        && pers_before == 0
-        && over_type >= 0
-        && !explicitly_cleared
-        && (is_mission_or_preset_active(on_mission, active_presets) || is_scripted_only)
-}
-
-/// Whether Fix 2b may force a dynamic fallback after `handoff_to_dynamic(type_idx, 0)`
-/// left `force_type_idx` set. Blocked while a mission, atmosphere preset, or
-/// scripted-only non-seasonal weather is active so we never start a 45 s sunny
-/// overtime on top of scripted mission/preset weather.
-#[inline]
-fn should_fallback_unmapped_handoff(
-    allow_fallback: u8,
-    force: i32,
-    over: i32,
-    on_mission: u8,
-    active_presets: u32,
-    is_scripted_only: bool,
-) -> bool {
-    allow_fallback == 0
-        && force >= 0
-        && over == -1
-        && !is_mission_or_preset_active(on_mission, active_presets)
-        && !is_scripted_only
-}
-
-/// Whether Fix 5 (`_RESET_WEATHER_OVERRIDES`) may clear residual lock/freeze state.
-#[inline]
-fn should_reset_overrides_run(on_mission: u8, active_presets: u32) -> bool {
-    !is_mission_or_preset_active(on_mission, active_presets)
-}
-
-/// Whether Fix 6 may switch the active weather cycle/subseason to `story_min_rank`.
-/// Skips special non-seasonal cycle sets (`cur_ci >= 4`), explicit weather overrides,
-/// missions, atmosphere presets, and active locks/transitions.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn should_sync_season(
-    cur_ci: u32,
-    override_type: i32,
-    on_mission: u8,
-    active_presets: u32,
-    force_type: i32,
-    frozen: u8,
-    over_type: i32,
-    script_trans_active: bool,
-) -> bool {
-    cur_ci < 4
-        && override_type < 0
-        && !is_mission_or_preset_active(on_mission, active_presets)
-        && force_type < 0
-        && frozen == 0
-        && over_type == -1
-        && !script_trans_active
-}
-
-/// The types a hold keeps on screen.
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum HeldType {
-    /// In one of the four seasons' schedules (or a freeze of whatever was there).
-    Seasonal,
-    /// In no schedule, but ordinary weather: the base types that scripts name.
-    Everyday,
-    /// Weather only a script brings (`is_scripted_only_weather`).
-    Story,
-}
-
-/// Free-roam orphaned-lock watchdog policy (Fix 7). Returns `Some((grace_sec, reason))`
-/// when the watchdog should accumulate time toward releasing a stuck hold, or `None`
-/// when the current weather state is legitimately owned (mission, preset, special
-/// cycle `cur_ci >= 4`, release/transition in flight). Without `limits`, a lock on a type
-/// outside the seasons is owned as well unless a mission/preset ended just now.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn watchdog_policy(
-    cur_ci: u32,
-    on_mission: u8,
-    active_presets: u32,
-    release_in_flight: bool,
-    hold: &Hold,
-    held: HeldType,
-    recent_mission: bool,
-    there_at_mission_end: bool,
-    recent_save: bool,
-    limits: bool,
-) -> Option<(f32, &'static str)> {
-    // A storm that the story brings after the mission is not left over from it. Ordinary weather
-    // is, also when a change that the mission started ends shortly after it.
-    let left_by_mission = match held {
-        HeldType::Story if limits => there_at_mission_end,
-        _ => recent_mission || (limits && there_at_mission_end),
-    };
-    if *hold == Hold::NONE
-        || cur_ci >= 4
-        || is_mission_or_preset_active(on_mission, active_presets)
-        || release_in_flight
-        || (!limits && held != HeldType::Seasonal && !left_by_mission)
-    {
-        return None;
-    }
-    let (sec, why) = match held {
-        HeldType::Story if limits && left_by_mission => {
-            (STORY_AFTER_MISSION_SEC, "story weather left by a mission")
-        }
-        HeldType::Story if limits => (STORY_SEC, "story weather that nothing ended"),
-        _ if left_by_mission => (POST_MISSION_GRACE_SEC, "post-mission grace elapsed"),
-        HeldType::Everyday => (IDLE_SCRIPT_SEC, "a script's lock left in free roam"),
-        _ if recent_save => (POST_SAVE_GRACE_SEC, "post-save grace elapsed"),
-        _ => (FREEROAM_TIMEOUT_SEC, "free-roam timeout elapsed"),
-    };
-    if (hold.override_type >= 0 || hold.blend.is_some()) && sec < IDLE_SCRIPT_SEC {
-        return Some((IDLE_SCRIPT_SEC, "a script's override or blend stood still"));
-    }
-    Some((sec, why))
-}
-
-/// What decides the weather now, for the log.
-fn held_by(hold: &Hold, over_type: i32, release_pending: u8, waits: bool) -> String {
-    let mut by = Vec::new();
-    if hold.force >= 0 {
-        by.push(format!("a script's lock on #{}", hold.force));
-    }
-    if hold.frozen != 0 {
-        by.push("a script's freeze".to_owned());
-    }
-    if hold.override_type >= 0 {
-        by.push(format!("a script's override with #{}", hold.override_type));
-    }
-    if let Some((prev, next, _)) = hold.blend {
-        by.push(format!("a script's blend of #{prev} and #{next}"));
-    }
-    if over_type != -1 {
-        let what = if release_pending != 0 { "the way back to the schedule over" } else { "a timed change to" };
-        by.push(format!("{what} #{over_type}"));
-    }
-    if waits {
-        by.push("a wait for the schedule to catch up".to_owned());
-    }
-    if by.is_empty() { "the schedule".to_owned() } else { by.join(", ") }
-}
-
-/// Where the schedule is (`winter 1, day 12 of 54`), and that day's types with their times.
-/// Call with the tables ready and a valid clock.
-unsafe fn schedule_today(t: &At, clk: &DateTime) -> (String, String) {
-    let g = &t.w.globals;
-    unsafe {
-        let ci = get::<u32>(t.g(g.active_cycle_idx)) as usize;
-        let si = get::<u32>(t.g(g.active_season_idx)) as usize;
-        let cyc = *(*get::<*const SetEntry>(t.g(g.weather_sets_ptr)).add(ci)).cycles.add(si);
-        let mut shifted = *clk;
-        t.add_days(&mut shifted, get::<i32>(t.g(g.day_offset)));
-        t.add_seconds(&mut shifted, (get::<f32>(t.g(g.time_offset)) * 86_400.0) as i32);
-        let day = t.days_since_year(&shifted, 1970).max(0) as usize % usize::from(cyc.count);
-        let season = match ["winter", "spring", "summer", "autumn"].get(ci) {
-            Some(name) => format!("{name} {}, day {} of {}", si + 1, day + 1, cyc.count),
-            None => format!("special set {ci}/{si}, day {} of {}", day + 1, cyc.count),
-        };
-        let pattern = *cyc.days.add(day) as usize;
-        if pattern >= usize::from(get::<u16>(t.g(g.day_patterns_count))) {
-            return (season, String::new());
-        }
-        let pat = *get::<*const DayPattern>(t.g(g.day_patterns_ptr)).add(pattern);
-        let (types, count) = if pat.arr_b.is_null() || pat.count_b == 0 {
-            (pat.arr_a, pat.count_a)
-        } else {
-            (pat.arr_b, pat.count_b)
-        };
-        if types.is_null() || pat.cum_times.is_null() {
-            return (season, String::new());
-        }
-        let day: Vec<String> = (0..usize::from(count.min(pat.count_t)))
-            .map(|j| format!("{} {}", hhmm(*pat.cum_times.add(j)), type_name(t, *types.add(j) as i32)))
-            .collect();
-        (season, day.join(", "))
-    }
-}
-
-/// A fraction of a day as a time: `0.5` is `12:00`.
-fn hhmm(frac: f32) -> String {
-    let min = (frac.clamp(0.0, 1.0) * 1440.0).round() as u32;
-    format!("{:02}:{:02}", min / 60, min % 60)
 }
 
 /// Scans the active subseason's generic `arr_a` slots directly for `type_idx`.
@@ -1082,9 +1519,7 @@ extern "system" fn hook_find_weather_in_season(type_idx: i32, out_day_off: *mut 
     ok
 }
 
-/// Fix 2b: Never leave `force_type_idx` stuck when `allow_fallback == 0` fails lookup
-/// in free roam, while preserving active mission, atmosphere preset, and scripted-only
-/// (e.g. hurricane) weather transitions.
+/// Fix 2b: Never leave `force_type_idx` stuck when `allow_fallback == 0` fails lookup.
 extern "system" fn hook_handoff_to_dynamic(type_idx: i32, allow_fallback: u8) {
     let t = at();
     let orig: extern "system" fn(i32, u8) =
@@ -1095,10 +1530,7 @@ extern "system" fn hook_handoff_to_dynamic(type_idx: i32, allow_fallback: u8) {
         let g = &t.w.globals;
         let force = get::<i32>(t.g(g.force_type_idx));
         let over = get::<i32>(t.g(g.over_type_idx));
-        let on_mission = get::<u8>(t.g(g.on_mission_flag));
-        let active_presets = get_active_preset_count(t);
-        let scripted_only = is_scripted_only_weather(t, type_idx) || is_scripted_only_weather(t, force);
-        if should_fallback_unmapped_handoff(allow_fallback, force, over, on_mission, active_presets, scripted_only) {
+        if allow_fallback == 0 && force >= 0 && over == -1 {
             tracing::debug!("weather: unmapped handoff for type #{type_idx}, falling back to dynamic");
             orig(type_idx, 1);
             if get::<i32>(t.g(g.force_type_idx)) >= 0 && get::<i32>(t.g(g.over_type_idx)) == -1 {
@@ -1109,8 +1541,7 @@ extern "system" fn hook_handoff_to_dynamic(type_idx: i32, allow_fallback: u8) {
 }
 
 /// Fix 2c: Also clear `persist_after_over` when `CLEAR_WEATHER_TYPE_PERSIST`
-/// runs mid-overtime transition, and record the explicit clear so mission/scripted
-/// overtime preservation respects it.
+/// runs mid-overtime transition.
 extern "system" fn hook_clear_weather_persist() {
     let t = at();
     unsafe {
@@ -1118,9 +1549,6 @@ extern "system" fn hook_clear_weather_persist() {
         let force = get::<i32>(t.g(g.force_type_idx));
         let over = get::<i32>(t.g(g.over_type_idx));
         let pers_after = get::<u8>(t.g(g.persist_after_over));
-        if over != -1 {
-            EXPLICIT_OVER_CLEAR.store(over, Ordering::Release);
-        }
         if force < 0 && over != -1 && pers_after == 1 {
             put::<u8>(t.g(g.persist_after_over), 0);
             tracing::debug!("weather: cleared mid-overtime persist flag for type #{over}");
@@ -1131,8 +1559,7 @@ extern "system" fn hook_clear_weather_persist() {
     orig();
 }
 
-/// Fix 5: Implement `_RESET_WEATHER_OVERRIDES` (empty lock/unlock stub in this build),
-/// without clobbering active mission or atmosphere-preset weather.
+/// Fix 5: Implement `_RESET_WEATHER_OVERRIDES` (empty lock/unlock stub in this build).
 extern "system" fn hook_reset_weather_overrides(ctx: usize) -> i64 {
     let t = at();
     let orig: extern "system" fn(usize) -> i64 =
@@ -1150,24 +1577,20 @@ extern "system" fn hook_reset_weather_overrides(ctx: usize) -> i64 {
         }
         t.lock_mutex();
         let g = &t.w.globals;
-        let on_mission = get::<u8>(t.g(g.on_mission_flag));
-        let active_presets = get_active_preset_count(t);
-        if should_reset_overrides_run(on_mission, active_presets) {
-            let force = get::<i32>(t.g(g.force_type_idx));
-            let over = get::<i32>(t.g(g.over_type_idx));
-            let freeze = get::<u8>(t.g(g.freeze_weather));
-            let pers_after = get::<u8>(t.g(g.persist_after_over));
-            if force >= 0 || freeze != 0 || (over != -1 && pers_after == 1) {
-                put::<u8>(t.g(g.freeze_weather), 0);
-                if over != -1 && pers_after == 1 {
-                    put::<u8>(t.g(g.persist_after_over), 0);
-                }
-                hook_clear_weather_persist();
-                if get::<i32>(t.g(g.force_type_idx)) >= 0 && get::<i32>(t.g(g.over_type_idx)) == -1 {
-                    t.clear_forced_weather();
-                }
-                tracing::debug!("weather: _RESET_WEATHER_OVERRIDES cleared residual lock/freeze");
+        let force = get::<i32>(t.g(g.force_type_idx));
+        let over = get::<i32>(t.g(g.over_type_idx));
+        let freeze = get::<u8>(t.g(g.freeze_weather));
+        let pers_after = get::<u8>(t.g(g.persist_after_over));
+        if force >= 0 || freeze != 0 || (over != -1 && pers_after == 1) {
+            put::<u8>(t.g(g.freeze_weather), 0);
+            if over != -1 && pers_after == 1 {
+                put::<u8>(t.g(g.persist_after_over), 0);
             }
+            hook_clear_weather_persist();
+            if get::<i32>(t.g(g.force_type_idx)) >= 0 && get::<i32>(t.g(g.over_type_idx)) == -1 {
+                t.clear_forced_weather();
+            }
+            tracing::debug!("weather: _RESET_WEATHER_OVERRIDES cleared residual lock/freeze");
         }
         t.unlock_mutex();
     }
@@ -1221,148 +1644,42 @@ extern "system" fn hook_get_prev_day_pattern(state: *const SeasonDayState) -> us
 /// Fix 3c: Align forecast/check queries with `time_offset`.
 extern "system" fn hook_eval_offset_hours(hours_ahead: f32, out: *mut WeatherEvalOut) {
     let t = at();
-    let time_off_hours = unsafe { get::<f32>(t.g(t.w.globals.time_offset)) } * 24.0;
+    let time_off_hours = unsafe { get_f32_atomic(t.g(t.w.globals.time_offset)) } * 24.0;
     let orig: extern "system" fn(f32, *mut WeatherEvalOut) =
         unsafe { std::mem::transmute(ORIG_EVAL_OFFSET_HOURS.load(Ordering::Acquire)) };
     orig(hours_ahead + time_off_hours, out);
 }
 
-/// Fix 3a: Align Stage-2 overtime release probe and `hold_until_epoch_sec` to
-/// the shifted `(clock + day_offset + time_offset)` domain.
-extern "system" fn hook_update_overtime(allow_complete: u8) -> u8 {
-    let t = at();
-    let orig: extern "system" fn(u8) -> u8 =
-        unsafe { std::mem::transmute(ORIG_UPDATE_OVERTIME.load(Ordering::Acquire)) };
-
+/// Fades from the weather shown now to what the schedule has `fade_sec` from
+/// now, with the title's own overtime change, then leaves it to the schedule
+/// (held until the schedule itself has reached that weather). Returns the type
+/// faded to. `lock` takes the title's weather lock for the change itself: not
+/// from inside its own overtime update.
+///
+/// # Safety
+/// On the title's thread with the weather tables loaded and `clk` valid.
+unsafe fn fade_to_schedule(t: &At, clk: &DateTime, fade_sec: f32, lock: bool) -> u32 {
     unsafe {
         let g = &t.w.globals;
-        let over_before = get::<i32>(t.g(g.over_type_idx));
-        if over_before == -1 {
-            EXPLICIT_OVER_CLEAR.store(-1, Ordering::Release);
-            return 0;
-        }
-        let saved_clear = EXPLICIT_OVER_CLEAR.load(Ordering::Acquire);
-        if saved_clear != -1 && saved_clear != over_before {
-            EXPLICIT_OVER_CLEAR.store(-1, Ordering::Release);
-        }
-
-        // Guard against 0/0 NaN if duration <= 0 or NaN.
-        let mut dur_ms = get::<f32>(t.g(g.over_dur_ms));
-        if !(dur_ms > 0.0) {
-            dur_ms = 1.0;
-            put::<f32>(t.g(g.over_dur_ms), dur_ms);
-            put::<f32>(t.g(g.over_rem_ms), 0.0);
-        }
-
-        let pers_before = get::<u8>(t.g(g.persist_after_over));
-        let rel_pending_before = get::<u8>(t.g(g.release_pending));
-        let dt = get::<f32>(t.g(g.frame_dt));
-        let rem_before = get::<f32>(t.g(g.over_rem_ms));
-
-        if allow_complete == 0 || rel_pending_before != 1 {
-            let on_mission = get::<u8>(t.g(g.on_mission_flag));
-            let active_presets = get_active_preset_count(t);
-            let scripted_only = is_scripted_only_weather(t, over_before);
-            let explicitly_cleared = EXPLICIT_OVER_CLEAR.load(Ordering::Acquire) == over_before;
-
-            // Preserve scripted mission/preset/hurricane overtime transitions whose
-            // caller passed `bPersist=0` (exposed by Fix 1): promoting `persist_after_over`
-            // on the completing tick lets vanilla lock the target weather instead of
-            // dropping it back to sunny seasonal weather.
-            let promoted_persist = allow_complete != 0
-                && overtime_will_complete(rem_before, dur_ms, dt)
-                && should_preserve_overtime_as_persist(
-                    on_mission,
-                    active_presets,
-                    rel_pending_before,
-                    pers_before,
-                    over_before,
-                    scripted_only,
-                    explicitly_cleared,
-                );
-            if promoted_persist {
-                put::<u8>(t.g(g.persist_after_over), 1);
-            }
-
-            let done = orig(allow_complete);
-            if done != 0 {
-                EXPLICIT_OVER_CLEAR.store(-1, Ordering::Release);
-                if promoted_persist {
-                    tracing::debug!(
-                        "weather: preserved scripted/mission overtime type #{over_before} as persistent"
-                    );
-                }
-            } else if promoted_persist {
-                put::<u8>(t.g(g.persist_after_over), 0);
-            }
-
-            // Fix 2b (overtime completion path): if Stage 1 finished with
-            // persist_after_over == 0 and HandoffToDynamic(over_before, 0)
-            // left force_type_idx set, release smoothly now that over_type_idx is -1
-            // (free roam + seasonal weather only).
-            if done != 0 && !promoted_persist && allow_complete != 0 && rel_pending_before == 0 && pers_before == 0 {
-                let force_after = get::<i32>(t.g(g.force_type_idx));
-                let over_after = get::<i32>(t.g(g.over_type_idx));
-                let scripted_after = scripted_only || is_scripted_only_weather(t, force_after);
-                if should_fallback_unmapped_handoff(
-                    0,
-                    force_after,
-                    over_after,
-                    on_mission,
-                    active_presets,
-                    scripted_after,
-                ) {
-                    let handoff: extern "system" fn(i32, u8) =
-                        std::mem::transmute(ORIG_HANDOFF_TO_DYNAMIC.load(Ordering::Acquire));
-                    handoff(over_before, 1);
-                    if get::<i32>(t.g(g.force_type_idx)) >= 0 && get::<i32>(t.g(g.over_type_idx)) == -1 {
-                        t.clear_forced_weather();
-                    }
-                    tracing::debug!("weather: released unmapped overtime handoff for type #{over_before}");
-                }
-            }
-            return done;
-        }
-
-        // Match the title's exact completion threshold (`FUN_142371b40`).
-        if !overtime_will_complete(rem_before, dur_ms, dt) {
-            return orig(allow_complete);
-        }
-
-        // Let the title finish Stage 1 cleanly without running its mismatched Stage-2 block.
-        let rel_dur = get::<f32>(t.g(g.release_dur));
-        put::<u8>(t.g(g.release_pending), 0);
-        let done = orig(allow_complete);
-        if done == 0 {
-            put::<u8>(t.g(g.release_pending), 1);
-            return 0;
-        }
-        EXPLICIT_OVER_CLEAR.store(-1, Ordering::Release);
-
-        let cur_clock = get::<DateTime>(t.g(g.clock));
-        if !clock_is_valid(&cur_clock) {
-            return 1;
-        }
-
         let mut ms_per_min = t.get_ms_per_game_min();
         if ms_per_min <= 0 {
             ms_per_min = 5000;
         }
-        let base_game_sec = (rel_dur * 60_000.0) / (ms_per_min as f32);
+        let base_game_sec = (fade_sec * 60_000.0) / (ms_per_min as f32);
         let mut cur_scale = get::<f32>(t.g(g.clock_time_scale));
         if cur_scale <= 0.0 {
             cur_scale = 1.0;
         }
 
         let day_off = get::<i32>(t.g(g.day_offset));
-        let time_off = get::<f32>(t.g(g.time_offset));
-        let time_off_sec = (time_off * 86_400.0) as i32;
+        let time_off = get_f32_atomic(t.g(g.time_offset));
+        let time_off_sec = if time_off.is_finite() { (time_off * 86_400.0).round() as i32 } else { 0 };
 
-        let mut probe = cur_clock;
+        let mut probe = *clk;
         t.add_seconds(&mut probe, (cur_scale * base_game_sec) as i32);
         let future_scale = t.get_time_scale_for_tod(time_of_day_fraction(&probe));
         if future_scale > cur_scale {
-            probe = cur_clock;
+            probe = *clk;
             t.add_seconds(&mut probe, (future_scale * base_game_sec) as i32);
         }
 
@@ -1373,7 +1690,15 @@ extern "system" fn hook_update_overtime(allow_complete: u8) -> u8 {
         let mut eval_out = WeatherEvalOut::default();
         t.eval_dynamic_at_date(&mut probe_copy, &mut sd_state, &mut eval_out);
 
-        t.start_overtime_weather(eval_out.next_type, rel_dur, 0);
+        // What the menu's choices show it as, so the fade ends where it stays.
+        let shown = climate::shown_as(t, eval_out.next_type);
+        if lock {
+            t.lock_mutex();
+        }
+        t.start_overtime_weather(shown, fade_sec, 0);
+        if lock {
+            t.unlock_mutex();
+        }
         put::<u8>(t.g(g.release_pending), 0);
         put::<i32>(t.g(g.hold_until_epoch_sec), 0);
 
@@ -1388,7 +1713,7 @@ extern "system" fn hook_update_overtime(allow_complete: u8) -> u8 {
             t.frac_day_to_hms(hold_frac, &mut h, &mut m, &mut s);
 
             // Compute `hold_until` in the same shifted clock domain as expiry checks.
-            let mut shifted_now = cur_clock;
+            let mut shifted_now = *clk;
             t.add_days(&mut shifted_now, day_off);
             t.add_seconds(&mut shifted_now, time_off_sec);
 
@@ -1403,10 +1728,84 @@ extern "system" fn hook_update_overtime(allow_complete: u8) -> u8 {
             }
             put::<i32>(t.g(g.hold_until_epoch_sec), t.epoch_seconds(&hold_date, 1970));
         }
+        eval_out.next_type
+    }
+}
+
+/// Fix 3a: Align Stage-2 overtime release probe and `hold_until_epoch_sec` to
+/// the shifted `(clock + day_offset + time_offset)` domain.
+extern "system" fn hook_update_overtime(allow_complete: u8) -> u8 {
+    let t = at();
+    let orig: extern "system" fn(u8) -> u8 =
+        unsafe { std::mem::transmute(ORIG_UPDATE_OVERTIME.load(Ordering::Acquire)) };
+
+    unsafe {
+        let g = &t.w.globals;
+        let over_before = get::<i32>(t.g(g.over_type_idx));
+        if over_before == -1 {
+            return 0;
+        }
+
+        // Guard against 0/0 NaN if duration <= 0 or NaN.
+        let mut dur_ms = get::<f32>(t.g(g.over_dur_ms));
+        if !(dur_ms > 0.0) {
+            dur_ms = 1.0;
+            put::<f32>(t.g(g.over_dur_ms), dur_ms);
+            put::<f32>(t.g(g.over_rem_ms), 0.0);
+        }
+
+        let pers_before = get::<u8>(t.g(g.persist_after_over));
+        let rel_pending_before = get::<u8>(t.g(g.release_pending));
+
+        if allow_complete == 0 || rel_pending_before != 1 {
+            let done = orig(allow_complete);
+            // Fix 2b (overtime completion path): if Stage 1 finished with
+            // persist_after_over == 0 and HandoffToDynamic(over_before, 0)
+            // left force_type_idx set, release smoothly now that over_type_idx is -1.
+            if done != 0
+                && allow_complete != 0
+                && rel_pending_before == 0
+                && pers_before == 0
+                && get::<i32>(t.g(g.force_type_idx)) >= 0
+                && get::<i32>(t.g(g.over_type_idx)) == -1
+            {
+                let handoff: extern "system" fn(i32, u8) =
+                    std::mem::transmute(ORIG_HANDOFF_TO_DYNAMIC.load(Ordering::Acquire));
+                handoff(over_before, 1);
+                if get::<i32>(t.g(g.force_type_idx)) >= 0 && get::<i32>(t.g(g.over_type_idx)) == -1 {
+                    t.clear_forced_weather();
+                }
+                tracing::debug!("weather: released unmapped overtime handoff for type #{over_before}");
+            }
+            return done;
+        }
+
+        let dt = get::<f32>(t.g(g.frame_dt));
+        let next_rem = get::<f32>(t.g(g.over_rem_ms)) - 1000.0 * dt;
+        // Match the title's exact completion threshold (`1.0 - min(1.0, next_rem / dur_ms) >= 1.0`).
+        if (1.0f32 - (next_rem / dur_ms).min(1.0f32)) < 1.0f32 {
+            return orig(allow_complete);
+        }
+
+        // Let the title finish Stage 1 cleanly without running its mismatched Stage-2 block.
+        let rel_dur = get::<f32>(t.g(g.release_dur));
+        put::<u8>(t.g(g.release_pending), 0);
+        let done = orig(allow_complete);
+        if done == 0 {
+            put::<u8>(t.g(g.release_pending), 1);
+            return 0;
+        }
+
+        let cur_clock = get::<DateTime>(t.g(g.clock));
+        if !clock_is_valid(&cur_clock) {
+            return 1;
+        }
+
+        let next_type = fade_to_schedule(t, &cur_clock, rel_dur, false);
 
         tracing::debug!(
             "weather: synced Stage-2 release -> type #{} (rel={rel_dur:.0}s, hold={})",
-            eval_out.next_type,
+            next_type,
             get::<i32>(t.g(g.hold_until_epoch_sec))
         );
     }
@@ -1416,7 +1815,10 @@ extern "system" fn hook_update_overtime(allow_complete: u8) -> u8 {
 extern "system" fn hook_weather_clock_save(save_buf: usize) -> i64 {
     let orig: extern "system" fn(usize) -> i64 =
         unsafe { std::mem::transmute(ORIG_WEATHER_CLOCK_SAVE.load(Ordering::Acquire)) };
+    // The save gets the title's own weather time offset, not the longer rain's.
+    let mine = unsafe { climate::before_save(at()) };
     let ret = orig(save_buf);
+    unsafe { climate::after_save(at(), mine) };
     if let Ok(mut wd) = watchdog().lock() {
         wd.last_save_at = Some(Instant::now());
     }
@@ -1427,32 +1829,29 @@ extern "system" fn hook_weather_clock_load(save_buf: usize) -> u64 {
     let orig: extern "system" fn(usize) -> u64 =
         unsafe { std::mem::transmute(ORIG_WEATHER_CLOCK_LOAD.load(Ordering::Acquire)) };
     let ret = orig(save_buf);
+    climate::on_load();
+    STORY_RECHECK.store(true, Ordering::Release);
+    DRAW_BY_LOAD.store(true, Ordering::Release);
+    crate::sky::on_load();
     PENDING_SEASON_SYNC.store(true, Ordering::Release);
-    EXPLICIT_OVER_CLEAR.store(-1, Ordering::Release);
     if let Ok(mut wd) = watchdog().lock() {
-        wd.hold = HoldWatch::default();
-        wd.log = WeatherLog::default();
+        wd.lock_accum_sec = 0.0;
         wd.mission_ended_at = None;
+        wd.gate.on_load();
+        wd.last_override_sync_at = None;
     }
     ret
 }
 
-/// Returns whether the title let go of the lock at once.
-unsafe fn release_weather_lock_on_game_thread(t: &At, reason: &str) -> bool {
+unsafe fn release_weather_lock_on_game_thread(t: &At, reason: &str) {
     unsafe {
         t.lock_mutex();
         let g = &t.w.globals;
         let old_force = get::<i32>(t.g(g.force_type_idx));
         let old_freeze = get::<u8>(t.g(g.freeze_weather));
-        let old_override = get::<i32>(t.g(g.override_type_idx));
-        let old_blend = (get::<i32>(t.g(g.script_trans_prev)), get::<i32>(t.g(g.script_trans_next)));
 
         put::<u8>(t.g(g.freeze_weather), 0);
         put::<i32>(t.g(g.override_type_idx), -1);
-        if lock_limits() {
-            put::<i32>(t.g(g.script_trans_prev), -1);
-            put::<i32>(t.g(g.script_trans_next), -1);
-        }
         put::<u8>(t.g(g.release_pending), 0);
         if get::<i32>(t.g(g.over_type_idx)) != -1 && get::<u8>(t.g(g.persist_after_over)) == 1 {
             put::<u8>(t.g(g.persist_after_over), 0);
@@ -1464,15 +1863,11 @@ unsafe fn release_weather_lock_on_game_thread(t: &At, reason: &str) -> bool {
             }
         }
         t.unlock_mutex();
-        tracing::info!(
-            "weather: released orphaned lock (force=#{old_force}, frozen={old_freeze}, override=#{old_override}, \
-             blend={old_blend:?}) — {reason}"
-        );
-        get::<i32>(t.g(g.force_type_idx)) < 0
+        tracing::info!("weather: released orphaned lock (force=#{old_force}, frozen={old_freeze}) — {reason}");
     }
 }
 
-unsafe fn sync_season_on_game_thread(t: &At, target_rank: i32) {
+unsafe fn sync_season_on_game_thread(t: &At, target_rank: i32, why: &str) {
     if !(0..MAX_SUBSEASONS as i32).contains(&target_rank) {
         return;
     }
@@ -1493,11 +1888,14 @@ unsafe fn sync_season_on_game_thread(t: &At, target_rank: i32) {
         let cur_ci = get::<u32>(t.g(g.active_cycle_idx));
         let cur_si = get::<u32>(t.g(g.active_season_idx));
 
+        // The new season's weather shows on the next frame, at once: a season
+        // changes only where that is not seen (the night, a sleep, a load) or
+        // where it was asked for, and its light jumps anyway (the date moves the sun).
         t.lock_weather_mutex();
         t.set_weather_cycle_season(set.hash, cyc.hash);
         t.unlock_weather_mutex();
         tracing::info!(
-            "weather: synced season ({cur_ci}, {cur_si}) -> ({dst_ci}, {dst_si}) (DOY {})",
+            "weather: synced season ({cur_ci}, {cur_si}) -> ({dst_ci}, {dst_si}) (DOY {}) ({why})",
             cyc.day_of_year
         );
     }
@@ -1505,6 +1903,77 @@ unsafe fn sync_season_on_game_thread(t: &At, target_rank: i32) {
 
 /// Fix 3b (stale hold timer), Fix 6 (monotonic season sync), and Fix 7
 /// (free-roam orphaned-lock watchdog).
+/// How far the blend may move in one tick and still count as a fade (a short
+/// day in F10 makes it run faster).
+const JUMP_INTERP: f32 = 0.15;
+
+/// Whether the weather went from `a` to `b` (prev, next, interp) without a fade:
+/// a type out of nowhere, or the blend leaping.
+fn is_jump(a: (i32, i32, f32), b: (i32, i32, f32)) -> bool {
+    let (ap, an, ai) = a;
+    let (bp, bn, bi) = b;
+    let held = |p: i32, n: i32| n < 0 || n == p;
+    if (ap, an) == (bp, bn) {
+        // A held weather has no blend to move.
+        return !held(ap, an) && (bi - ai).abs() > JUMP_INTERP;
+    }
+    // The fade got where it was going (held there, or the next one starts).
+    if bp == an && ai >= 1.0 - JUMP_INTERP && (held(bp, bn) || bi <= JUMP_INTERP) {
+        return false;
+    }
+    // The same weather held, written either way.
+    if held(ap, an) && held(bp, bn) && ap == bp {
+        return false;
+    }
+    // A new fade starting from the weather that was held.
+    !(held(ap, an) && bp == ap && bi <= JUMP_INTERP)
+}
+
+/// Logs a weather change with no fade (stage 0: the title's own, 1: as shown,
+/// with the F10 choices), and what was going on: the in-game time, season, the
+/// longer rain's time offset and any script hold.
+///
+/// # Safety
+/// On the title's thread, right after its dynamic weather update, with the tables loaded.
+unsafe fn log_weather_jumps(t: &At, stage: usize) {
+    static LAST: Mutex<[Option<(i32, i32, f32)>; 2]> = Mutex::new([None, None]);
+    let Some(now) = (unsafe { crate::sky::blend_now(t.base) }) else { return };
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let was = last[stage].replace(now);
+    let Some(was) = was else { return };
+    if !is_jump(was, now) {
+        return;
+    }
+    unsafe {
+        let g = &t.w.globals;
+        let clk = get::<DateTime>(t.g(g.clock));
+        let rank = get::<u32>(t.g(g.active_cycle_idx)) * 2 + get::<u32>(t.g(g.active_season_idx));
+        let show = |(p, n, i): (i32, i32, f32)| {
+            format!("{} -> {} {:.0}%", crate::sky::type_label(t.base, p), crate::sky::type_label(t.base, n), i * 100.0)
+        };
+        tracing::info!(
+            "weather jump ({}): {} => {} at {:02}:{:02}, season rank {rank}, day offset {}, time offset {:.4}, over #{}, force #{}, mission {}, scripts {}",
+            if stage == 0 { "game" } else { "shown" },
+            show(was),
+            show(now),
+            clk.hour,
+            clk.minute,
+            get::<i32>(t.g(g.day_offset)),
+            get_f32_atomic(t.g(g.time_offset)),
+            get::<i32>(t.g(g.over_type_idx)),
+            get::<i32>(t.g(g.force_type_idx)),
+            get::<u8>(t.g(g.on_mission_flag)),
+            get_active_preset_count(t),
+        );
+    }
+}
+
+/// The weather shown on the last tick, and on the one before it.
+static SHOWN: Mutex<Option<(i32, i32, f32)>> = Mutex::new(None);
+static SHOWN_BEFORE: Mutex<Option<(i32, i32, f32)>> = Mutex::new(None);
+/// Held on screen from a sleep's clock jump until he wakes (the sleep delay).
+static SLEEP_HOLD: Mutex<Option<(i32, i32, f32)>> = Mutex::new(None);
+
 extern "system" fn hook_update_dynamic() {
     let t = at();
 
@@ -1517,9 +1986,8 @@ extern "system" fn hook_update_dynamic() {
             if clock_is_valid(&clk) {
                 let mut shifted = clk;
                 let day_off = get::<i32>(t.g(g.day_offset));
-                let time_off = get::<f32>(t.g(g.time_offset));
-                t.add_days(&mut shifted, day_off);
-                t.add_seconds(&mut shifted, (time_off * 86_400.0) as i32);
+                let time_off = get_f32_atomic(t.g(g.time_offset));
+                add_shifted_offset(t, &mut shifted, day_off, time_off);
                 let now_sec = i64::from(t.epoch_seconds(&shifted, 1970));
                 let hold64 = i64::from(hold);
                 if hold64 < now_sec || hold64 > now_sec + 86_400 {
@@ -1533,6 +2001,25 @@ extern "system" fn hook_update_dynamic() {
     let orig: extern "system" fn() =
         unsafe { std::mem::transmute(ORIG_UPDATE_DYNAMIC.load(Ordering::Acquire)) };
     orig();
+    let ready = unsafe { weather_tables_ready(t) };
+    // Jumps in the title's own weather, before the menu's choices go on it.
+    if ready {
+        unsafe { log_weather_jumps(t, 0) };
+    }
+    // The F10 weather type choices go on the weathers the title just picked,
+    // before the rain fix and the F10 line read them.
+    if ready {
+        unsafe { climate::remap_types(t) };
+        // What was on screen the tick before: held over a sleep until he wakes.
+        if let Some(now) = unsafe { crate::sky::blend_now(t.base) } {
+            let mut last = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+            *SHOWN_BEFORE.lock().unwrap_or_else(|e| e.into_inner()) = last.replace(now);
+        }
+        // And in what is shown, with them.
+        unsafe { log_weather_jumps(t, 1) };
+    }
+    // Apply the rain fix before reading `wet_level`; the F10 status line is
+    // refreshed after `climate::tick` so preview/hurricane changes show immediately.
     // SAFETY: still on the title thread, immediately after its dynamic update.
     unsafe { crate::rain::tick() };
 
@@ -1558,44 +2045,193 @@ extern "system" fn hook_update_dynamic() {
         let pers_after = get::<u8>(t.g(g.persist_after_over));
         let rel_pending = get::<u8>(t.g(g.release_pending));
         let frozen = get::<u8>(t.g(g.freeze_weather));
-        let override_type = get::<i32>(t.g(g.override_type_idx));
         let script_prev = get::<i32>(t.g(g.script_trans_prev));
         let script_next = get::<i32>(t.g(g.script_trans_next));
         let cur_ci = get::<u32>(t.g(g.active_cycle_idx));
         let cur_si = get::<u32>(t.g(g.active_season_idx));
         let cur_rank = (cur_ci * 2 + cur_si) as i32;
-        let story_min_rank = query_story_min_rank(t);
+        let story_rank = query_story_min_rank(t);
+        let story_min_rank = story_rank;
+        let mode = season_mode();
+        // Polled every tick, so F10 changes are never missed.
+        let (draw, mask) = menu_choice_changed();
+        let starts = if matches!(mode, SeasonMode::Story) {
+            [-1i32; MAX_SUBSEASONS]
+        } else {
+            log_season_table_once(t, cur_ci, cur_si, story_rank);
+            season_starts(t)
+        };
+        // In-game day counted from 06:00 without ever passing a 1969 date to `days_since_year`.
+        // A sleep through the night: the clock jumped on this tick. The season then
+        // changes the sleep delay later (F10 test page), behind the sleep screen.
+        let (slept, sleep_due, waking) = {
+            static LAST: Mutex<Option<i64>> = Mutex::new(None);
+            static DUE: Mutex<Option<Instant>> = Mutex::new(None);
+            let now_sec = i64::from(t.days_since_year(&clk, 1970)) * 86_400
+                + i64::from(clk.hour * 3600 + clk.minute * 60 + clk.second);
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            let slept = last.is_some_and(|l| slept_through_night(l, now_sec));
+            if slept {
+                tracing::info!(
+                    "weather: slept through the night: the clock jumped {:+} min to {:02}:{:02}",
+                    (now_sec - last.unwrap_or(now_sec)) / 60,
+                    clk.hour,
+                    clk.minute
+                );
+            }
+            *last = Some(now_sec);
+            let mut due = DUE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut hold = SLEEP_HOLD.lock().unwrap_or_else(|e| e.into_inner());
+            if slept {
+                let ms = larp_hle::settings::sleep_delay_ms();
+                *due = Some(Instant::now() + Duration::from_millis(u64::from(ms)));
+                // The title has just put the new day's weather on: the old one stays
+                // on screen until he wakes.
+                *hold = (ms > 0).then(|| *SHOWN_BEFORE.lock().unwrap_or_else(|e| e.into_inner())).flatten();
+            }
+            let sleep_due = due.is_some_and(|at| Instant::now() >= at);
+            if sleep_due {
+                *due = None;
+                if hold.take().is_some() {
+                    tracing::info!("weather: woke up: the new weather and season show now");
+                }
+            }
+            if let Some((p, n, i)) = *hold
+                && p >= 0
+            {
+                crate::sky::set_blend(t.base, p as usize, n.max(p) as usize, i);
+            }
+            (slept, sleep_due, due.is_some())
+        };
+        let weather_day = if matches!(mode, SeasonMode::Random { .. } | SeasonMode::Year { .. }) {
+            let base_day = t.days_since_year(&clk, 1970);
+            if clk.hour < SEASON_CHANGE_HOUR { base_day - 1 } else { base_day }
+        } else {
+            0
+        };
+        // After an override, the story mode (chosen in F10) goes back to the story's
+        // season once, in either direction, then leaves the seasons to the story.
+        if !matches!(mode, SeasonMode::Story) {
+            RETURN_TO_STORY.store(true, Ordering::Release);
+        } else if story_rank >= 0 && STORY_RECHECK.swap(false, Ordering::AcqRel) && vanilla_chosen() {
+            // A save made with another mode keeps its season in the save: vanilla
+            // chosen on purpose takes the story's back.
+            RETURN_TO_STORY.store(true, Ordering::Release);
+        }
+        let wanted_rank: Option<i32> = match mode {
+            // Only once the story's rank is known (not while loading).
+            SeasonMode::Story if story_rank >= 0 && RETURN_TO_STORY.load(Ordering::Acquire) => {
+                let back = story_rank.max(0);
+                if cur_rank == back {
+                    RETURN_TO_STORY.store(false, Ordering::Release);
+                    None
+                } else {
+                    Some(back)
+                }
+            }
+            SeasonMode::Story => None,
+            SeasonMode::Fixed(r) => Some(r),
+            SeasonMode::Random { days, bag } => season_plan().lock().ok().map(|mut plan| {
+                // A new season mode or a shuffle in F10: a new season at once.
+                plan.allowed = larp_hle::settings::seasons_allowed();
+                plan.shares = larp_hle::settings::season_shares();
+                let now_off = |r: i32| (0..8).contains(&r) && plan.allowed & (1 << r) == 0;
+                if draw || (mask && (now_off(cur_rank) || now_off(plan.current))) {
+                    plan.redraw();
+                    tracing::info!("weather: season override: F10 mode change, shuffle or season switched off, drawing a new season");
+                } else if mask {
+                    // A season switched on or off elsewhere: the bag is drawn anew.
+                    plan.bag.clear();
+                }
+                if DRAW_BY_LOAD.swap(false, Ordering::AcqRel) && larp_hle::settings::season_by_load() {
+                    plan.forget();
+                }
+                let chooser = match bag {
+                    SeasonBag::Florida => Chooser::Florida(rain_chance()),
+                    // With an F10 rain chance, random follows it too; without, the bag.
+                    SeasonBag::Mixed => match larp_hle::settings::rain_chance() {
+                        Some(chance) => Chooser::Jump(chance),
+                        None => Chooser::Bag(&SEASON_BAG),
+                    },
+                };
+                let (mut r, changed) = plan.wanted(weather_day, days, cur_rank, Instant::now(), chooser, slept);
+                // The first of this session: rather the one the last session had.
+                let kept = if !changed {
+                    None
+                } else if larp_hle::settings::keep_season() {
+                    plan.kept_instead(bag, weather_day, days)
+                } else {
+                    // Not at a later draw either, once it is switched on.
+                    plan.kept = None;
+                    None
+                };
+                if let Some(kept) = kept {
+                    r = kept.rank;
+                    tracing::info!(
+                        "weather: season override: rank {r} of the last session goes on, since in-game day {} (now {weather_day})",
+                        kept.day
+                    );
+                } else if changed {
+                    keep_season(KeptSeason { rank: r, day: weather_day, bag });
+                }
+                // Nothing drawn yet: hold the current season (and keep the story sync off).
+                let r = if r < 0 { cur_rank } else { r };
+                if changed && kept.is_none() {
+                    let own = usize::try_from(r).ok().and_then(|i| plan.shares.get(i).copied().flatten());
+                    let how = match chooser {
+                        _ if own.is_some() => format!("its own chance {}%", own.unwrap_or(0)),
+                        Chooser::Bag(_) => "from the bag".to_owned(),
+                        Chooser::Florida(c) | Chooser::Jump(c) => format!("rain chance {:.0}%", c * 100.0),
+                    };
+                    tracing::info!(
+                        "weather: season override: {bag:?} season: rank {r} for {days} day(s) from in-game day {weather_day}; {how}"
+                    );
+                }
+                r
+            }),
+            SeasonMode::Year { year_days } => {
+                let start_doy = if starts[0] >= 0 { starts[0] } else { FALLBACK_YEAR_START_DOY };
+                florida_settle().lock().ok().map(|mut fs| {
+                    match fs.settled(weather_day, Instant::now(), slept) {
+                        Some(day) => {
+                            let doy = florida_doy(day, year_days, start_doy);
+                            let r = rank_for_doy(&starts, doy);
+                            if fs.last_logged != Some((day, r)) {
+                                fs.last_logged = Some((day, r));
+                                tracing::info!(
+                                    "weather: season override: calendar year: in-game day {day} = day {} of {year_days} = DOY {doy} -> rank {r}",
+                                    day.rem_euclid(year_days) + 1
+                                );
+                            }
+                            r
+                        }
+                        None => cur_rank,
+                    }
+                })
+            }
+        };
+        // A rank this build's table does not have can never be switched to: hold the
+        // current season instead of retrying it forever. Skipped while the table is
+        // not loaded yet (every start -1).
+        let table_loaded = starts.iter().any(|&s| s >= 0);
+        let wanted_rank = wanted_rank.map(|want| {
+            let known = usize::try_from(want).is_ok_and(|w| w < MAX_SUBSEASONS && starts[w] >= 0);
+            if known || !table_loaded {
+                return want;
+            }
+            if !MISSING_RANK_WARNED.swap(true, Ordering::AcqRel) {
+                tracing::warn!(
+                    "weather: season override: rank {want} is not in this build's season table; holding rank {cur_rank}"
+                );
+            }
+            cur_rank
+        });
 
         let release_in_flight = rel_pending != 0 || (over_type != -1 && pers_after == 0);
         let script_trans_active = script_prev != -1 && script_next != -1;
 
-        // The weather on screen: one type, or the way from one to the next.
-        let prev_type = get::<i32>(t.g(g.prev_type_idx));
-        let next_type = get::<i32>(t.g(g.next_type_idx));
-        let interp = get::<f32>(t.g(g.type_interp));
-        let on_screen = if next_type >= 0 && interp >= 0.5 { next_type } else { prev_type };
-
-        let limits = lock_limits();
-        let every_hold = Hold {
-            force: force_type,
-            frozen,
-            override_type,
-            blend: script_trans_active.then_some((script_prev, script_next, interp.to_bits())),
-        };
-        let hold = if limits { every_hold } else { Hold { override_type: -1, blend: None, ..every_hold } };
-        let (blend_prev, blend_next, _) = hold.blend.unwrap_or((-1, -1, 0));
-        let types = [hold.force, hold.override_type, blend_prev, blend_next];
-        let held = if types.iter().any(|&i| is_scripted_only_weather(t, i)) {
-            HeldType::Story
-        } else if types.iter().any(|&i| is_outside_schedules(t, i)) {
-            HeldType::Everyday
-        } else {
-            HeldType::Seasonal
-        };
-
         let mut release_reason: Option<&'static str> = None;
-        let mut sync_target: Option<i32> = None;
-        let mut note = None;
+        let mut sync_target: Option<(i32, &'static str)> = None;
 
         if let Ok(mut wd) = watchdog().lock() {
             let elapsed_sec = wd
@@ -1618,7 +2254,7 @@ extern "system" fn hook_update_dynamic() {
                 || (wd.prev_active_presets > 0 && active_presets == 0)
             {
                 wd.mission_ended_at = Some(now);
-                wd.hold.sec = 0.0;
+                wd.lock_accum_sec = 0.0;
             }
             wd.prev_on_mission = on_mission;
             wd.prev_active_presets = active_presets;
@@ -1630,92 +2266,185 @@ extern "system" fn hook_update_dynamic() {
                 wd.last_story_rank = story_min_rank;
             }
 
-            // Fix 6: Monotonic season reconciliation (never demotes subseasons and never
-            // overrides special non-seasonal cycle sets or explicit weather overrides).
-            if PENDING_SEASON_SYNC.load(Ordering::Acquire) {
-                if cur_ci < 4 && story_min_rank <= cur_rank {
+            // Free roam with nothing holding the weather. An atmosphere preset does not
+            // count: the title keeps one on all night (his log), so the night and
+            // sleep gates never opened.
+            let season_quiet = on_mission == 0 && force_type < 0 && frozen == 0 && over_type == -1 && !script_trans_active;
+
+            if let Some(want) = wanted_rank {
+                // Season override (fixed or random): hold `want` exactly, in either
+                // direction, switching only in quiet free roam.
+                PENDING_SEASON_SYNC.store(false, Ordering::Release);
+                let why = wd.gate.step(GateTick {
+                    now,
+                    want,
+                    cur: cur_rank,
+                    quiet: season_quiet,
+                    chosen: draw || mask,
+                    minute: clk.hour * 60 + clk.minute,
+                    slept: sleep_due,
+                    waking,
+                });
+                // Why a season that is due waits for free roam: logged when that changes.
+                {
+                    static HELD_BY: Mutex<Option<(u8, u32, i32, u8, i32, bool)>> = Mutex::new(None);
+                    let by = (want != cur_rank && !season_quiet)
+                        .then_some((on_mission, active_presets, force_type, frozen, over_type, script_trans_active));
+                    let mut last = HELD_BY.lock().unwrap_or_else(|e| e.into_inner());
+                    if *last != by {
+                        *last = by;
+                        if let Some((m, p, f, z, o, sc)) = by {
+                            tracing::info!(
+                                "weather: season rank {want} waits: the weather is held (mission {m}, scripts {p}, force #{f}, frozen {z}, overtime #{o}, script fade {sc})"
+                            );
+                        }
+                    }
+                }
+                // At most one retry every 10 s if a switch fails (1 s while loading, when
+                // the title may still set its own), while explicit F10 changes apply at once.
+                let retry = Duration::from_secs(if wd.gate.loaded { 1 } else { 10 });
+                if let Some(why) = why
+                    && (draw
+                        || why == GATE_SLEPT
+                        || wd
+                            .last_override_sync_at
+                            .is_none_or(|t0| now.saturating_duration_since(t0) >= retry))
+                {
+                    wd.last_override_sync_at = Some(now);
+                    sync_target = Some((want, why));
+                }
+            } else if PENDING_SEASON_SYNC.load(Ordering::Acquire) {
+                // Fix 6: Monotonic season reconciliation (never demotes subseasons).
+                if story_min_rank <= cur_rank {
                     PENDING_SEASON_SYNC.store(false, Ordering::Release);
-                } else if should_sync_season(
-                    cur_ci,
-                    override_type,
-                    on_mission,
-                    active_presets,
-                    force_type,
-                    frozen,
-                    over_type,
-                    script_trans_active,
-                ) {
+                } else if on_mission == 0
+                    && active_presets == 0
+                    && force_type < 0
+                    && frozen == 0
+                    && over_type == -1
+                    && !script_trans_active
+                {
                     PENDING_SEASON_SYNC.store(false, Ordering::Release);
-                    sync_target = Some(story_min_rank);
+                    sync_target = Some((story_min_rank, "the story moved on"));
                 }
             }
 
             // Fix 7: Free-roam orphaned-lock / freeze watchdog.
-            let recent_mission = wd
-                .mission_ended_at
-                .is_some_and(|t0| now.saturating_duration_since(t0) < RECENT_WINDOW);
-            let recent_save = wd
-                .last_save_at
-                .is_some_and(|t0| now.saturating_duration_since(t0) < RECENT_WINDOW);
-            wd.hold.see(hold, now);
-            let limit = watchdog_policy(
-                cur_ci,
-                on_mission,
-                active_presets,
-                release_in_flight || (!limits && script_trans_active),
-                &hold,
-                held,
-                recent_mission,
-                wd.hold.there_at(wd.mission_ended_at),
-                recent_save,
-                limits,
-            );
-            if wd.hold.outlasted(limit.map(|l| l.0), clock_running, elapsed_sec) {
-                wd.mission_ended_at = None;
-                release_reason = limit.map(|l| l.1);
-            }
-
-            let free_roam = clock_running && !is_mission_or_preset_active(on_mission, active_presets);
-            if on_screen >= 0 {
-                note = wd.log.step(on_screen, free_roam, elapsed_sec).map(|n| (n, clock_running));
-            }
-        }
-
-        if let Some((note, clock_running)) = note {
-            let (season, today) = schedule_today(t, &clk);
-            let by = held_by(&every_hold, over_type, rel_pending, get::<i32>(t.g(g.hold_until_epoch_sec)) > 0);
-            let (h, m, name) = (clk.hour, clk.minute, type_name(t, on_screen));
-            match note {
-                Note::Changed { from: None, .. } => {
-                    tracing::info!("weather: {h:02}:{m:02} starts with {name}, by {by}; {season}");
+            // The preview (F10 option) is held on purpose; it lets itself go.
+            let has_lock = (force_type >= 0 && !climate::holds(force_type)) || frozen != 0;
+            let in_freeroam =
+                on_mission == 0 && active_presets == 0 && !release_in_flight && !script_trans_active;
+            if has_lock && in_freeroam {
+                if force_type != wd.tracked_lock_type || frozen != wd.tracked_frozen {
+                    wd.tracked_lock_type = force_type;
+                    wd.tracked_frozen = frozen;
+                    wd.lock_accum_sec = 0.0;
                 }
-                Note::Changed { from: Some(from), stood } => {
-                    let from = type_name(t, from);
-                    tracing::info!(
-                        "weather: {h:02}:{m:02} {from} -> {name} after {:.0} min, by {by}; {season}",
-                        stood / 60.0
-                    );
+                let recent_mission = wd
+                    .mission_ended_at
+                    .is_some_and(|t0| now.saturating_duration_since(t0) < RECENT_WINDOW);
+                let recent_save = wd
+                    .last_save_at
+                    .is_some_and(|t0| now.saturating_duration_since(t0) < RECENT_WINDOW);
+                let (target_sec, why) = if recent_mission {
+                    (POST_MISSION_GRACE_SEC, "post-mission grace elapsed")
+                } else if recent_save {
+                    (POST_SAVE_GRACE_SEC, "post-save grace elapsed")
+                } else {
+                    (FREEROAM_TIMEOUT_SEC, "free-roam timeout elapsed")
+                };
+                if clock_running {
+                    wd.lock_accum_sec += elapsed_sec;
+                    if wd.lock_accum_sec >= target_sec {
+                        wd.lock_accum_sec = 0.0;
+                        wd.tracked_lock_type = -2;
+                        wd.tracked_frozen = 0;
+                        wd.mission_ended_at = None;
+                        release_reason = Some(why);
+                    }
                 }
-                Note::StandsStill { stood, roamed } => {
-                    tracing::info!(
-                        "weather: {h:02}:{m:02} still {name} after {:.0} min ({:.0} of them free roam with a running \
-                         clock), by {by}; {season}: {today}; mission={on_mission} presets={active_presets} \
-                         clock_running={clock_running} story_rank={story_min_rank}",
-                        stood / 60.0,
-                        roamed / 60.0
-                    );
-                }
+            } else {
+                wd.lock_accum_sec = 0.0;
+                wd.tracked_lock_type = -2;
+                wd.tracked_frozen = 0;
             }
         }
 
-        if let Some(target_rank) = sync_target {
-            sync_season_on_game_thread(t, target_rank);
+        // Hourly debug diagnostic (season override only, diagnostics builds): which day
+        // of which season the title's own schedule picks now, next to every lock that
+        // can hold the weather on top of it. Skipped entirely unless debug is enabled.
+        if !matches!(mode, SeasonMode::Story) && tracing::enabled!(tracing::Level::DEBUG) {
+            let hour_key = t.days_since_year(&clk, 1970) * 24 + clk.hour;
+            let again = DIAG_AFTER_SWITCH.swap(false, Ordering::AcqRel);
+            if again || LAST_DIAG_HOUR.swap(hour_key, Ordering::AcqRel) != hour_key {
+                let mut probe = clk;
+                add_shifted_offset(t, &mut probe, get::<i32>(t.g(g.day_offset)), get_f32_atomic(t.g(g.time_offset)));
+                let mut sd = SeasonDayState::default();
+                let mut out = WeatherEvalOut::default();
+                t.eval_dynamic_at_date(&mut probe, &mut sd, &mut out);
+                let set_count = usize::from(get::<u16>(t.g(g.weather_set_count)));
+                let sets = get::<*const SetEntry>(t.g(g.weather_sets_ptr));
+                let mut days_in_season = 0u16;
+                if !sets.is_null() && (sd.cycle_idx as usize) < set_count {
+                    let set = *sets.add(sd.cycle_idx as usize);
+                    if !set.cycles.is_null() && sd.season_idx < u32::from(set.count) {
+                        days_in_season = (*set.cycles.add(sd.season_idx as usize)).count;
+                    }
+                }
+                tracing::debug!(
+                    "weather: season override: {:04}-{:02}-{:02} {:02}:{:02}: rank {} day {} of {days_in_season}; schedule #{} -> #{} ({:.0}%); force {} freeze {} over {} (persist {}, release {}) override {} script {}->{} presets {} mission {} hold {}",
+                    clk.year,
+                    clk.month + 1,
+                    clk.day,
+                    clk.hour,
+                    clk.minute,
+                    sd.cycle_idx * 2 + sd.season_idx,
+                    sd.day_idx + 1,
+                    out.prev_type,
+                    out.next_type,
+                    out.interp * 100.0,
+                    force_type,
+                    frozen,
+                    over_type,
+                    pers_after,
+                    rel_pending,
+                    get::<i32>(t.g(g.override_type_idx)),
+                    script_prev,
+                    script_next,
+                    active_presets,
+                    on_mission,
+                    get::<i32>(t.g(g.hold_until_epoch_sec))
+                );
+            }
         }
-        if let Some(why) = release_reason
-            && release_weather_lock_on_game_thread(t, why)
-            && let Ok(mut wd) = watchdog().lock()
-        {
-            wd.hold.let_go(now);
+
+        climate::tick(
+            t,
+            &climate::Now {
+                clk,
+                // An atmosphere preset does not count: the title keeps one on all
+                // night, which kept the longer rain and the F10 weather off then.
+                quiet: on_mission == 0 && force_type < 0 && frozen == 0 && over_type == -1 && !script_trans_active,
+                mission: on_mission != 0,
+                mission_weather: climate::mission_weather(t),
+            },
+        );
+        crate::sky::refresh_status();
+
+        if let Some((target_rank, why)) = sync_target {
+            // A shuffle or another season chosen in F10: another day's weather too.
+            if why == GATE_CHOSEN {
+                let seed = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos() as u64);
+                let days = climate::shift_day(seed);
+                tracing::info!("weather: shuffle: the weather schedule moves {days} day(s) on");
+            }
+            sync_season_on_game_thread(t, target_rank, why);
+            DIAG_AFTER_SWITCH.store(true, Ordering::Release);
+        }
+        if let Some(why) = release_reason {
+            release_weather_lock_on_game_thread(t, why);
         }
     }
 }
@@ -1724,25 +2453,17 @@ extern "system" fn hook_update_dynamic() {
 // Installation
 // ---------------------------------------------------------------------------
 
-/// Whether `LARP_WEATHER_FIX` asks for the fixes: on by default (unset or
-/// empty), and off only for `0`, `off`, `false` or `no` (any case).
+/// Whether `LARP_WEATHER_FIX` asks for the fixes: opt-in, only when it is `1`.
+///
+/// The fixes patch a module of the title in memory and arm a season sync and a
+/// watchdog of their own, so they stay off until the user asks for them.
 fn parse_enabled(value: Option<&str>) -> bool {
-    match value.map(str::trim) {
-        None | Some("") => true,
-        Some(v) => !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
-    }
+    value.is_some_and(|v| v.trim() == "1")
 }
 
 fn env_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_enabled(std::env::var("LARP_WEATHER_FIX").ok().as_deref()))
-}
-
-/// Whether a hold on a type outside the seasons, an override and a blend end some time as well
-/// (`LARP_WEATHER_LOCK_LIMIT`).
-fn lock_limits() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_enabled(std::env::var("LARP_WEATHER_LOCK_LIMIT").ok().as_deref()))
 }
 
 /// Atomically places the 1 byte patch + 10 detours; if ANY site fails to patch
@@ -1797,12 +2518,17 @@ unsafe fn restore_code_bytes(target: usize, orig: &[u8]) {
     }
 }
 
+/// Whether the built-in fixes were installed (their `update_dynamic` hook too).
+pub fn installed() -> bool {
+    AT.get().is_some()
+}
+
 /// Installs the dynamic weather and season fixes in the mapped image at `base`
 /// if this build has a weather hook table (`larp_game::hooks::Hooks::weather`).
 /// Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize) {
     if !env_enabled() {
-        tracing::info!("weather: disabled (LARP_WEATHER_FIX=0)");
+        tracing::debug!("weather: not installed (LARP_WEATHER_FIX=1 installs the fixes)");
         return;
     }
     let Some(w) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.weather) else {
@@ -1917,7 +2643,7 @@ pub fn install(blake3_hex: &str, base: usize) {
     ) {
         Ok(placed) => {
             // Publish `AT` ONLY after all 11 hooks succeed atomically.
-            let _ = AT.set(At { w, base });
+            let _ = AT.set(At { w, base, is_1021: crate::sky::is_target_build(blake3_hex) });
             tracing::info!("weather: dynamic weather & season fixes installed ({placed}/11 hooks)");
         }
         Err(why) => {
@@ -1928,28 +2654,433 @@ pub fn install(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AT, AtomicUsize, Duration, FREEROAM_TIMEOUT_SEC, HeldType, Hold, HoldWatch, IDLE_SCRIPT_SEC, Instant, KINDS,
-        MAX_SUBSEASONS, MAX_WEATHER_TYPES, Note, Ordering, POST_MISSION_GRACE_SEC, POST_SAVE_GRACE_SEC,
-        RuntimeSeasonMap, SET_AGAIN_WINDOW, STANDS_STILL_SEC, STORY_AFTER_MISSION_SEC, STORY_SEC, WeatherLog, held_by,
-        hhmm, install_all_atomic, is_everyday, overtime_will_complete, parse_enabled, record_kind,
-        should_fallback_unmapped_handoff, should_preserve_overtime_as_persist, should_reset_overrides_run,
-        should_sync_season, watchdog_policy,
-    };
+    use super::{AT, AtomicUsize, Chooser, Ordering, SEASON_BAG, SeasonPlan, install_all_atomic, is_jump, parse_enabled, parse_season_mode};
 
-    /// Weather fixes default ON when unset; explicit 0/off/false/no disables them.
     #[test]
-    fn weather_fix_defaults_on_and_allows_opt_out() {
-        assert!(parse_enabled(None));
-        assert!(parse_enabled(Some("")));
-        assert!(parse_enabled(Some("1")));
-        assert!(parse_enabled(Some(" 1 ")));
-        assert!(parse_enabled(Some("true")));
-        assert!(parse_enabled(Some("classic")));
+    fn fades_are_not_jumps() {
+        assert!(!is_jump((28, 8, 0.30), (28, 8, 0.32)), "a fade going on");
+        assert!(!is_jump((28, 8, 0.97), (8, 12, 0.01)), "the next fade starts where it went");
+        assert!(!is_jump((28, 8, 0.99), (8, 8, 1.0)), "the end is held");
+        assert!(!is_jump((8, 8, 1.0), (8, 12, 0.02)), "a fade from a held weather");
+        assert!(!is_jump((8, -1, 0.0), (8, 8, 1.0)), "held either way");
+    }
+
+    #[test]
+    fn jumps_are_found() {
+        assert!(is_jump((28, 32, 0.30), (8, 8, 1.0)), "rain out of nowhere");
+        assert!(is_jump((28, 8, 0.10), (28, 8, 0.90)), "the blend leaps");
+        assert!(is_jump((28, 8, 0.40), (8, 12, 0.0)), "a fade cut short");
+        assert!(is_jump((28, 32, 0.50), (28, 8, 0.50)), "another target mid-fade");
+    }
+
+    /// `LARP_WEATHER_SEASON`: a rank holds it, `random` draws, anything else keeps the story.
+    #[test]
+    fn season_mode_parses() {
+        use super::SeasonBag::{Florida, Mixed};
+        use super::SeasonMode::*;
+        use super::{RAIN_HIGH, RAIN_LOW, RAIN_NORMAL, parse_rain_chance};
+        assert_eq!(parse_season_mode(None, None), Story);
+        assert_eq!(parse_season_mode(Some(""), None), Story);
+        assert_eq!(parse_season_mode(Some("abc"), None), Story);
+        assert_eq!(parse_season_mode(Some("8"), None), Story);
+        assert_eq!(parse_season_mode(Some("-1"), None), Story);
+        assert_eq!(parse_season_mode(Some("sometimes"), None), Story);
+        assert_eq!(parse_season_mode(Some(" 5 "), None), Fixed(5));
+        assert_eq!(parse_season_mode(Some("0"), None), Fixed(0));
+        assert_eq!(parse_season_mode(Some("florida"), None), Random { days: 2, bag: Florida });
+        assert_eq!(parse_season_mode(Some("Florida"), Some("1")), Random { days: 1, bag: Florida });
+        assert_eq!(parse_season_mode(Some("random"), None), Random { days: 2, bag: Mixed });
+        assert_eq!(parse_season_mode(Some("RANDOM"), Some("3")), Random { days: 3, bag: Mixed });
+        assert_eq!(parse_season_mode(Some("random"), Some("0")), Random { days: 2, bag: Mixed });
+        assert_eq!(parse_season_mode(Some("random"), Some("x")), Random { days: 2, bag: Mixed });
+        assert_eq!(parse_season_mode(Some("year"), None), Year { year_days: 24 });
+        assert_eq!(parse_season_mode(Some("year"), Some("48")), Year { year_days: 48 });
+        assert_eq!(parse_season_mode(Some("year"), Some("3")), Year { year_days: 24 });
+        assert_eq!(parse_rain_chance(None), RAIN_NORMAL);
+        assert_eq!(parse_rain_chance(Some(" HIGH ")), RAIN_HIGH);
+        assert_eq!(parse_rain_chance(Some("low")), RAIN_LOW);
+        assert_eq!(parse_rain_chance(Some("lots")), RAIN_NORMAL);
+        assert_eq!(parse_rain_chance(Some("40")), 0.40);
+        assert_eq!(parse_rain_chance(Some("40%")), 0.40);
+        assert_eq!(parse_rain_chance(Some("140")), RAIN_NORMAL);
+    }
+
+    /// The bag gives every season, never the same one twice in a row, and changes
+    /// only when the days are up and the day has settled.
+    #[test]
+    fn season_bag_covers_all_without_repeats() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut plan = SeasonPlan::new(12345);
+        let mut seen = [0u32; 8];
+        let mut prev = -1;
+        for day in 0..1000 {
+            let base = 100 * day as u64;
+            assert_eq!(plan.wanted(day, 1, 0, at(base), Chooser::Bag(&SEASON_BAG), false).1, false, "unsettled day drew");
+            let (r, changed) = plan.wanted(day, 1, 0, at(base + 6), Chooser::Bag(&SEASON_BAG), false);
+            assert!(changed);
+            assert!((0..8).contains(&r));
+            assert_ne!(r, prev, "same season twice in a row at day {day}");
+            prev = r;
+            seen[r as usize] += 1;
+        }
+        assert!(seen.iter().all(|&n| n > 0));
+        assert!(seen[5] > 2 * seen[0] && seen[6] > 2 * seen[7]);
+        let wet = seen[5] + seen[6];
+        assert!(wet * 100 / 1000 >= 40, "wet seasons only {wet} of 1000");
+    }
+
+    /// Seasons with a chance of their own come that often; the mode draws the rest.
+    #[test]
+    fn seasons_come_as_often_as_asked() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let run = |allowed: u8, set: &[(usize, u32)], chooser: Chooser, shuffle: bool| {
+            let mut plan = SeasonPlan::new(99);
+            plan.allowed = allowed;
+            set.iter().for_each(|&(r, n)| plan.shares[r] = Some(n));
+            let (mut seen, mut same, mut prev) = ([0.0f32; 8], 0, 3);
+            for day in 0..8000 {
+                if shuffle {
+                    plan.redraw();
+                }
+                let t = t0 + Duration::from_secs(100 * day as u64);
+                plan.wanted(day, 1, prev, t, chooser, false);
+                let (r, changed) = plan.wanted(day, 1, prev, t + Duration::from_secs(6), chooser, false);
+                assert!(changed);
+                same += i32::from(r == prev);
+                prev = r;
+                seen[r as usize] += 100.0 / 8000.0;
+            }
+            (seen, same)
+        };
+        for chooser in [Chooser::Bag(&SEASON_BAG), Chooser::Florida(0.35), Chooser::Jump(0.5)] {
+            let (seen, _) = run(0xFF, &[(5, 50), (0, 10)], chooser, false);
+            assert!((seen[5] - 50.0).abs() < 2.5 && (seen[0] - 10.0).abs() < 2.5, "{seen:?}");
+            assert!((1..5).all(|r| seen[r] > 0.0));
+            let (seen, _) = run(0xFF, &[(5, 100)], chooser, false);
+            assert!(seen[5] > 99.9, "{seen:?}");
+            let (seen, _) = run(0xFF, &[(5, 100), (6, 100)], chooser, false);
+            assert!((seen[5] - 50.0).abs() < 2.5 && (seen[6] - 50.0).abs() < 2.5);
+            // The others off: shared out between the two.
+            let (seen, _) = run(0b0110_0000, &[(5, 10), (6, 10)], chooser, false);
+            assert!((seen[5] - 50.0).abs() < 2.5 && seen[5] + seen[6] > 99.9);
+            // A shuffle never gives the season there is, while there is another.
+            assert_eq!(run(0xFF, &[(5, 75), (6, 25)], chooser, true).1, 0);
+            assert!(run(0xFF, &[(5, 100)], chooser, true).0[5] > 99.9);
+        }
+    }
+
+    /// A clock flickering between two days never draws; days and older saves do.
+    #[test]
+    fn a_season_changes_only_when_it_is_not_seen() {
+        use super::{GATE_CHOSEN, GATE_SLEPT, GateTick, SeasonGate, slept_through_night};
+        // Sleeps: 08:10 -> 06:30 the next day goes through the night; 23:00 -> 23:40
+        // is too short; 07:00 -> 21:00 never gets dark; a step back is no sleep.
+        let at = |day: i64, h: i64, m: i64| day * 86_400 + h * 3600 + m * 60;
+        assert!(slept_through_night(at(10, 8, 10), at(11, 6, 30)));
+        assert!(!slept_through_night(at(10, 23, 0), at(10, 23, 20)));
+        assert!(slept_through_night(at(10, 21, 0), at(10, 22, 0)));
+        assert!(!slept_through_night(at(10, 7, 0), at(10, 21, 0)));
+        assert!(slept_through_night(at(10, 4, 0), at(10, 7, 0)));
+        assert!(!slept_through_night(at(11, 6, 30), at(10, 8, 10)));
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let k = |s: u64, want: i32, cur: i32| GateTick {
+            now: t0 + Duration::from_secs(s),
+            want,
+            cur,
+            quiet: true,
+            chosen: false,
+            minute: 14 * 60,
+            slept: false,
+            waking: false,
+        };
+        let mut g = SeasonGate::new();
+        // Not quiet yet (loading), then quiet: at once, for a few seconds.
+        assert_eq!(g.step(GateTick { quiet: false, ..k(0, 4, 2) }), None);
+        assert_eq!(g.step(k(60, 4, 2)), None, "the save's own season comes first");
+        assert_eq!(g.step(k(62, 4, 2)), Some("after a load"));
+        // 18:49:18 in his log: put back while the weather was still fading.
+        assert_eq!(g.step(GateTick { quiet: false, ..k(63, 4, 1) }), None);
+        assert_eq!(g.step(k(67, 4, 1)), Some("after a load"));
+        assert_eq!(g.step(k(68, 4, 4)), None);
+        // By day: a new season waits, however long.
+        for s in 70..200 {
+            assert_eq!(g.step(k(s, 5, 4)), None, "{s}");
+        }
+        // The dark of the night only: 22:00 to 04:50; never with a mission or a lock on.
+        assert_eq!(g.step(GateTick { minute: 21 * 60 + 59, ..k(200, 5, 4) }), None);
+        assert_eq!(g.step(GateTick { minute: 4 * 60 + 50, ..k(201, 5, 4) }), None);
+        assert_eq!(g.step(GateTick { minute: 22 * 60, quiet: false, ..k(202, 5, 4) }), None);
+        assert_eq!(g.step(GateTick { minute: 22 * 60, ..k(203, 5, 4) }), Some("at night"));
+        assert_eq!(g.step(GateTick { minute: 4 * 60 + 49, ..k(204, 5, 4) }), Some("at night"));
+        // Waking up at night: the night does not come before the sleep's own change.
+        assert_eq!(g.step(GateTick { minute: 3 * 60, waking: true, ..k(204, 5, 4) }), None);
+        // A sleep through the night: on the tick the clock jumps only.
+        assert_eq!(g.step(GateTick { slept: true, quiet: false, ..k(204, 5, 4) }), None);
+        assert_eq!(g.step(GateTick { slept: true, ..k(204, 5, 4) }), Some(GATE_SLEPT));
+        assert_eq!(g.step(k(204, 5, 4)), None);
+        // The title puts its own season back: undone at once, by day too.
+        assert_eq!(g.step(k(205, 5, 5)), None);
+        assert_eq!(g.step(k(206, 5, 4)), Some("the title had put its own back"));
+        assert_eq!(g.step(k(230, 5, 4)), None);
+        // An F10 choice waits only for a mission or a running change to end.
+        assert_eq!(g.step(GateTick { chosen: true, quiet: false, want: 6, ..k(231, 6, 4) }), None);
+        assert_eq!(g.step(k(240, 6, 4)), Some(GATE_CHOSEN));
+        assert_eq!(g.step(k(241, 6, 6)), None);
+        assert_eq!(g.step(k(242, 7, 6)), None);
+        // A load opens it again.
+        g.on_load();
+        assert_eq!(g.step(k(250, 7, 6)), None);
+        assert_eq!(g.step(k(252, 7, 6)), Some("after a load"));
+        assert_eq!(g.step(k(256, 7, 7)), None);
+        assert_eq!(g.step(k(262, 8, 7)), None);
+    }
+
+    #[test]
+    fn a_restart_keeps_the_season() {
+        use super::{KeptSeason, SeasonBag};
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let kept = KeptSeason { rank: 6, day: 14, bag: SeasonBag::Florida };
+        assert_eq!(KeptSeason::read(&kept.text()), Some(kept));
+        for junk in ["", "season = 9\nday = 1\nmode = Florida", "season = 1\nday = x\nmode = Mixed", "season = 1\nday = 1"] {
+            assert_eq!(KeptSeason::read(junk), None, "{junk}");
+        }
+        let start = |day: i32, bag, change: fn(&mut SeasonPlan)| {
+            let mut plan = SeasonPlan::new(7);
+            plan.kept = Some(kept);
+            change(&mut plan);
+            plan.wanted(day, 2, 1, t0, Chooser::Florida(0.35), false);
+            assert!(plan.wanted(day, 2, 1, t0 + Duration::from_secs(2), Chooser::Florida(0.35), false).1);
+            (plan.kept_instead(bag, day, 2), plan)
+        };
+        for day in [13, 14, 15] {
+            let (got, mut plan) = start(day, SeasonBag::Florida, |_| ());
+            assert_eq!((got, plan.current), (Some(kept), 6));
+            assert_eq!(plan.wanted(day, 2, 6, t0 + Duration::from_secs(3), Chooser::Florida(0.35), false), (6, false));
+            assert_eq!(plan.kept_instead(SeasonBag::Florida, day, 2), None, "once");
+        }
+        // Its two days still end on day 16.
+        let (_, mut plan) = start(15, SeasonBag::Florida, |_| ());
+        plan.wanted(16, 2, 6, t0 + Duration::from_secs(10), Chooser::Florida(0.35), false);
+        assert!(plan.wanted(16, 2, 6, t0 + Duration::from_secs(20), Chooser::Florida(0.35), false).1);
+        // A load, where each one is to bring another.
+        let (_, mut plan) = start(14, SeasonBag::Florida, |_| ());
+        plan.forget();
+        let (next, changed) = plan.wanted(14, 2, 6, t0 + Duration::from_secs(30), Chooser::Florida(0.35), false);
+        assert!(changed && (0..8).contains(&next));
+        assert_eq!(start(16, SeasonBag::Florida, |_| ()).0, None, "over");
+        assert_eq!(start(10, SeasonBag::Florida, |_| ()).0, None, "an older save");
+        assert_eq!(start(14, SeasonBag::Mixed, |_| ()).0, None, "another mode");
+        assert_eq!(start(14, SeasonBag::Florida, |p| p.allowed = !(1 << 6)).0, None, "switched off");
+        assert_eq!(start(14, SeasonBag::Florida, |p| p.redraw()).0, None, "shuffled");
+    }
+
+    #[test]
+    fn season_plan_ignores_flicker() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let ms = |m: u64| t0 + Duration::from_millis(m);
+        let mut plan = SeasonPlan::new(7);
+        assert_eq!(plan.wanted(15, 1, 2, ms(0), Chooser::Bag(&SEASON_BAG), false), (-1, false));
+        let (a, changed) = plan.wanted(15, 1, 2, ms(6000), Chooser::Bag(&SEASON_BAG), false);
+        assert!(changed && a != 2);
+        // Flicker 14 <-> 15 every 500 ms for a minute: no draw.
+        for i in 0..120u64 {
+            let d = if i % 2 == 0 { 14 } else { 15 };
+            assert_eq!(plan.wanted(d, 1, a, ms(6500 + 500 * i), Chooser::Bag(&SEASON_BAG), false), (a, false));
+        }
+        // Day 16 holds: one draw.
+        assert_eq!(plan.wanted(16, 1, a, ms(70_000), Chooser::Bag(&SEASON_BAG), false).1, false);
+        let (b, changed) = plan.wanted(16, 1, a, ms(76_000), Chooser::Bag(&SEASON_BAG), false);
+        assert!(changed && b != a);
+        assert_eq!(plan.wanted(16, 1, b, ms(80_000), Chooser::Bag(&SEASON_BAG), false), (b, false));
+        // Every 3 days.
+        let mut plan = SeasonPlan::new(9);
+        let (c, _) = plan.wanted(100, 3, 0, ms(10_000), Chooser::Bag(&SEASON_BAG), false);
+        let (c2, changed) = plan.wanted(100, 3, 0, ms(16_000), Chooser::Bag(&SEASON_BAG), false);
+        assert!(c == -1 && changed);
+        for (i, d) in [101, 102].into_iter().enumerate() {
+            let t = 20_000 + 10_000 * i as u64;
+            plan.wanted(d, 3, c2, ms(t), Chooser::Bag(&SEASON_BAG), false);
+            assert_eq!(plan.wanted(d, 3, c2, ms(t + 6000), Chooser::Bag(&SEASON_BAG), false), (c2, false));
+        }
+        plan.wanted(103, 3, c2, ms(50_000), Chooser::Bag(&SEASON_BAG), false);
+        assert!(plan.wanted(103, 3, c2, ms(56_000), Chooser::Bag(&SEASON_BAG), false).1);
+        // An older save (well back in time) draws again.
+        plan.wanted(40, 3, 0, ms(60_000), Chooser::Bag(&SEASON_BAG), false);
+        assert!(plan.wanted(40, 3, 0, ms(66_000), Chooser::Bag(&SEASON_BAG), false).1);
+    }
+
+    /// The Florida seasons: more rain chance, more wet seasons; no season twice in a
+    /// row; mostly a step to a neighbouring season; none wet at 0%.
+    #[test]
+    fn florida_seasons_follow_the_rain_chance_and_move_smoothly() {
+        use std::time::{Duration, Instant};
+        let run = |chance: f32| {
+            let t0 = Instant::now();
+            let mut plan = SeasonPlan::new(4242);
+            let (mut wet, mut near, mut prev) = (0, 0, -1);
+            for day in 0..2000 {
+                let t = t0 + Duration::from_secs(100 * day as u64);
+                plan.wanted(day, 1, 0, t, Chooser::Florida(chance), false);
+                let (r, changed) = plan.wanted(day, 1, 0, t + Duration::from_secs(6), Chooser::Florida(chance), false);
+                assert!(changed && (0..8).contains(&r));
+                assert_ne!(r, prev, "same season twice in a row");
+                if prev >= 0 {
+                    let d = (r - prev).rem_euclid(8);
+                    near += i32::from(d.min(8 - d) == 1);
+                }
+                prev = r;
+                wet += i32::from(r == 5 || r == 6);
+                if chance <= 0.0 {
+                    assert!((0..=2).contains(&r), "0% keeps to the dry winter months, got {r}");
+                }
+            }
+            (wet, near)
+        };
+        let (dry_wet, _) = run(0.0);
+        assert_eq!(dry_wet, 0);
+        let (low, _) = run(0.2);
+        let (normal, near) = run(0.35);
+        let (high, _) = run(0.55);
+        let (all, _) = run(1.0);
+        assert!(low < normal && normal < high && high < all, "{low} {normal} {high} {all}");
+        assert!(near >= 1400, "only {near} of 1999 steps to a neighbouring season");
+    }
+
+    /// The first season after loading goes by the rain chance alone, so a high
+    /// chance can start straight in a wet season.
+    #[test]
+    fn the_first_florida_season_can_jump() {
+        let w = super::florida_weights(0, 1.0, false, super::ALL_SEASONS);
+        assert!(w[5] > 0.0 && w[6] > 0.0 && w[0] == 0.0);
+        let w = super::florida_weights(0, 1.0, true, super::ALL_SEASONS);
+        assert!(w[5] > 0.0, "a far season stays possible, only less likely");
+        assert!(super::florida_weights(5, 0.5, true, super::ALL_SEASONS)[4] > super::florida_weights(5, 0.5, true, super::ALL_SEASONS)[1]);
+    }
+
+    /// A changed F10 choice draws a new season at once, on the same day, by the
+    /// new rain chance alone.
+    #[test]
+    fn a_changed_choice_draws_at_once() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(6);
+        let mut plan = SeasonPlan::new(99);
+        plan.wanted(40, 2, 7, t0, Chooser::Florida(0.55), false);
+        let (first, changed) = plan.wanted(40, 2, 7, later, Chooser::Florida(0.55), false);
+        assert!(changed && first >= 0);
+        assert_eq!(plan.wanted(40, 2, first, later, Chooser::Florida(0.0), false), (first, false), "no change without a redraw");
+        for _ in 0..50 {
+            plan.redraw();
+            let (r, changed) = plan.wanted(40, 2, first, later, Chooser::Florida(0.0), false);
+            assert!(changed && (0..=2).contains(&r), "{r}");
+            plan.redraw();
+            let (r, changed) = plan.wanted(40, 2, r, later, Chooser::Florida(1.0), false);
+            assert!(changed && (r == 5 || r == 6), "{r}");
+        }
+    }
+
+    /// Random with an F10 rain chance jumps anywhere by that chance alone.
+    #[test]
+    fn random_follows_the_rain_chance_when_set() {
+        let mut plan = SeasonPlan::new(5);
+        for from in 0..8 {
+            for _ in 0..30 {
+                let wet = plan.florida_next(from, 1.0, true);
+                assert!((wet == 5 || wet == 6) && wet != from, "{from} -> {wet}");
+                let dry = plan.florida_next(from, 0.0, true);
+                assert!((0..=2).contains(&dry) && dry != from, "{from} -> {dry}");
+            }
+        }
+    }
+
+    /// Seasons switched off in F10 never come, whatever the mode or chance; with
+    /// every season off, all count again.
+    #[test]
+    fn switched_off_seasons_never_come() {
+        use super::{ALL_SEASONS, SEASON_BAG, florida_weights};
+        let no_summer_2_spring_2: u8 = ALL_SEASONS & !(1 << 5) & !(1 << 3);
+        let mut plan = SeasonPlan::new(11);
+        plan.allowed = no_summer_2_spring_2;
+        for from in 0..8 {
+            for chance in [0.0, 0.35, 1.0] {
+                for first in [true, false] {
+                    for _ in 0..40 {
+                        let r = plan.florida_next(from, chance, first);
+                        assert!(r != 5 && r != 3, "{from} {chance} -> {r}");
+                    }
+                }
+            }
+        }
+        // 100% with only one wet season left: always that one.
+        assert!((0..50).all(|_| plan.florida_next(0, 1.0, true) == 6));
+        // No wet season allowed: the chance goes to the dry ones.
+        let dry_only = ALL_SEASONS & !(1 << 5) & !(1 << 6);
+        let w = florida_weights(0, 1.0, false, dry_only);
+        assert!(w[5] == 0.0 && w[6] == 0.0 && w.iter().sum::<f32>() > 0.0);
+        // The bag skips them too.
+        let mut bagged = SeasonPlan::new(3);
+        bagged.allowed = no_summer_2_spring_2;
+        for _ in 0..100 {
+            let r = bagged.draw(-1, &SEASON_BAG);
+            assert!(r != 5 && r != 3, "{r}");
+        }
+        // Everything off counts as everything on.
+        assert!(florida_weights(0, 0.35, false, 0).iter().sum::<f32>() > 0.0);
+    }
+
+    /// The calendar year walks the seasons in calendar order with real proportions.
+    #[test]
+    fn calendar_year_is_in_order() {
+        use super::{florida_doy, rank_for_doy};
+        // Starting days of year as build b99f876b's table has them.
+        let starts = [349, 38, 64, 90, 119, 180, 250, 301];
+        assert_eq!(rank_for_doy(&starts, 349), 0);
+        assert_eq!(rank_for_doy(&starts, 364), 0);
+        assert_eq!(rank_for_doy(&starts, 0), 0);
+        assert_eq!(rank_for_doy(&starts, 37), 0);
+        assert_eq!(rank_for_doy(&starts, 38), 1);
+        assert_eq!(rank_for_doy(&starts, 200), 5);
+        assert_eq!(rank_for_doy(&starts, 260), 6);
+        assert_eq!(rank_for_doy(&starts, 340), 7);
+        assert_eq!(florida_doy(0, 24, starts[0]), 349);
+        assert_eq!(florida_doy(24, 24, starts[0]), 349);
+        assert_eq!(florida_doy(-1, 24, starts[0]), florida_doy(23, 24, starts[0]));
+        // The year follows the table's own rank 0 start.
+        assert_eq!(florida_doy(0, 24, 10), 10);
+        assert_eq!(florida_doy(0, 24, 365 + 3), 3);
+        // Over one 24-day year: every season, in calendar order, wet ~ a third.
+        let mut counts = [0; 8];
+        let mut order = Vec::new();
+        for day in 0..24 * 10 {
+            let r = rank_for_doy(&starts, florida_doy(day / 10, 24, starts[0]));
+            counts[r as usize] += 1;
+            if order.last() != Some(&r) {
+                order.push(r);
+            }
+        }
+        assert_eq!(order, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        let wet = counts[5] + counts[6];
+        assert!((60..=110).contains(&wet), "wet tenths {wet} of 240");
+        assert!(counts[5] > counts[1] && counts[0] > counts[2]);
+    }
+
+    /// The fixes are opt-in: unset, and everything but `1`, leaves the title
+    /// exactly as it is.
+    #[test]
+    fn weather_fix_is_opt_in() {
+        assert!(!parse_enabled(None));
+        assert!(!parse_enabled(Some("")));
         assert!(!parse_enabled(Some("0")));
         assert!(!parse_enabled(Some("off")));
-        assert!(!parse_enabled(Some("OFF")));
-        assert!(!parse_enabled(Some("false")));
+        assert!(!parse_enabled(Some("true")));
+        assert!(parse_enabled(Some("1")));
+        assert!(parse_enabled(Some(" 1 ")));
     }
 
     /// If any detour fails mid-install, every previously placed patch/detour
@@ -2010,309 +3141,5 @@ mod tests {
         for orig in &origs {
             assert_eq!(orig.load(Ordering::Acquire), 0, "all trampoline pointers must be cleared on rollback");
         }
-    }
-
-    /// Scripted hurricane/mission overtime transitions started with `bPersist=0`
-    /// must be promoted back to persistent on completion unless explicitly cleared.
-    #[test]
-    fn hurricane_and_mission_overtime_preserved_unless_explicitly_cleared() {
-        // Active mission with bPersist=0 (Fix 1) preserves even seasonal weather.
-        assert!(should_preserve_overtime_as_persist(1, 0, 0, 0, 12, false, false));
-        // Active atmosphere preset preserves hurricane weather even if on_mission == 0.
-        assert!(should_preserve_overtime_as_persist(0, 1, 0, 0, 42, true, false));
-        // Scripted-only non-seasonal weather (e.g. hurricane) is preserved even outside mission flag.
-        assert!(should_preserve_overtime_as_persist(0, 0, 0, 0, 42, true, false));
-        // Explicit CLEAR_WEATHER_TYPE_PERSIST mid-overtime always wins.
-        assert!(!should_preserve_overtime_as_persist(1, 1, 0, 0, 42, true, true));
-        // Release Stage-2 transitions (`rel_pending == 1`) or already-persistent transitions stay untouched.
-        assert!(!should_preserve_overtime_as_persist(1, 0, 1, 0, 42, true, false));
-        assert!(!should_preserve_overtime_as_persist(1, 0, 0, 1, 42, true, false));
-        // Normal free-roam seasonal overtime with bPersist=0 is NOT forced persistent.
-        assert!(!should_preserve_overtime_as_persist(0, 0, 0, 0, 5, false, false));
-    }
-
-    #[test]
-    fn overtime_completion_matches_title_threshold() {
-        assert!(!overtime_will_complete(1000.0, 5000.0, 0.016));
-        assert!(overtime_will_complete(16.0, 5000.0, 0.016));
-        assert!(overtime_will_complete(10.0, 5000.0, 0.016));
-        assert!(overtime_will_complete(0.0, 1.0, 0.0));
-    }
-
-    /// Unmapped `handoff_to_dynamic(type_idx, 0)` (called by Atmosphere Preset Manager
-    /// before applying a preset) must never spawn a rogue 45 s sunny overtime during
-    /// missions, presets, or scripted-only hurricane weather.
-    #[test]
-    fn handoff_fallback_respects_missions_presets_and_scripted_weather() {
-        assert!(should_fallback_unmapped_handoff(0, 7, -1, 0, 0, false));
-        assert!(!should_fallback_unmapped_handoff(0, 7, -1, 1, 0, false));
-        assert!(!should_fallback_unmapped_handoff(0, 7, -1, 0, 2, false));
-        assert!(!should_fallback_unmapped_handoff(0, 42, -1, 0, 0, true));
-        assert!(!should_fallback_unmapped_handoff(1, 7, -1, 0, 0, false));
-        assert!(!should_fallback_unmapped_handoff(0, -1, -1, 0, 0, false));
-        assert!(!should_fallback_unmapped_handoff(0, 7, 3, 0, 0, false));
-    }
-
-    /// `_RESET_WEATHER_OVERRIDES` (Fix 5) skips clearing during active missions or presets.
-    #[test]
-    fn reset_overrides_skips_active_mission_or_preset() {
-        assert!(should_reset_overrides_run(0, 0));
-        assert!(!should_reset_overrides_run(1, 0));
-        assert!(!should_reset_overrides_run(0, 1));
-    }
-
-    /// Season sync (Fix 6) skips special non-seasonal cycle sets (`cur_ci >= 4`) and
-    /// explicit weather overrides (`override_type >= 0`).
-    #[test]
-    fn season_sync_guards_special_cycles_and_overrides() {
-        assert!(should_sync_season(1, -1, 0, 0, -1, 0, -1, false));
-        assert!(!should_sync_season(4, -1, 0, 0, -1, 0, -1, false));
-        assert!(!should_sync_season(1, 15, 0, 0, -1, 0, -1, false));
-        assert!(!should_sync_season(1, -1, 1, 0, -1, 0, -1, false));
-        assert!(!should_sync_season(1, -1, 0, 1, -1, 0, -1, false));
-        assert!(!should_sync_season(1, -1, 0, 0, 3, 0, -1, false));
-        assert!(!should_sync_season(1, -1, 0, 0, -1, 1, -1, false));
-        assert!(!should_sync_season(1, -1, 0, 0, -1, 0, 4, false));
-        assert!(!should_sync_season(1, -1, 0, 0, -1, 0, -1, true));
-    }
-
-    fn lock(force: i32) -> Hold {
-        Hold { force, ..Hold::NONE }
-    }
-
-    /// The limit for a lock on a type of this sort in free roam, by how long ago a mission ended
-    /// (and whether the lock was there then) and whether the game was saved just now.
-    fn limit(held: HeldType, recent_mission: bool, there: bool, recent_save: bool, limits: bool) -> Option<f32> {
-        watchdog_policy(1, 0, 0, false, &lock(42), held, recent_mission, there, recent_save, limits).map(|l| l.0)
-    }
-
-    /// Watchdog (Fix 7) never touches a hold that has an owner, or no hold at all.
-    #[test]
-    fn watchdog_leaves_owned_weather_alone() {
-        for limits in [false, true] {
-            let policy = |ci, mission, presets, in_flight, hold: &Hold| {
-                watchdog_policy(ci, mission, presets, in_flight, hold, HeldType::Seasonal, true, true, true, limits)
-            };
-            assert!(policy(1, 0, 0, false, &lock(5)).is_some());
-            assert_eq!(policy(1, 1, 0, false, &lock(5)), None);
-            assert_eq!(policy(1, 0, 1, false, &lock(5)), None);
-            assert_eq!(policy(4, 0, 0, false, &lock(5)), None);
-            assert_eq!(policy(1, 0, 0, true, &lock(5)), None);
-            assert_eq!(policy(1, 0, 0, false, &Hold::NONE), None);
-        }
-    }
-
-    /// Seasonal locks keep the short timers; no other lock lasts for ever any more.
-    #[test]
-    fn every_lock_ends_some_time_in_free_roam() {
-        use HeldType::{Everyday, Seasonal, Story};
-        for limits in [false, true] {
-            assert_eq!(limit(Seasonal, true, false, false, limits), Some(POST_MISSION_GRACE_SEC));
-            assert_eq!(limit(Seasonal, false, false, true, limits), Some(POST_SAVE_GRACE_SEC));
-            assert_eq!(limit(Seasonal, false, false, false, limits), Some(FREEROAM_TIMEOUT_SEC));
-            // A change that the mission started and that ended after it locks its type as well.
-            assert_eq!(limit(Everyday, true, false, false, limits), Some(POST_MISSION_GRACE_SEC));
-        }
-        assert_eq!(limit(Everyday, false, false, false, true), Some(IDLE_SCRIPT_SEC));
-        assert_eq!(limit(Everyday, false, false, true, true), Some(IDLE_SCRIPT_SEC));
-        // Left by a mission however long ago (the game was paused in between).
-        assert_eq!(limit(Everyday, false, true, false, true), Some(POST_MISSION_GRACE_SEC));
-        // The story's storm is not cut after 15 seconds, and does not stay for ever either.
-        assert_eq!(limit(Story, true, true, false, true), Some(STORY_AFTER_MISSION_SEC));
-        assert_eq!(limit(Story, false, true, false, true), Some(STORY_AFTER_MISSION_SEC));
-        assert_eq!(limit(Story, true, false, false, true), Some(STORY_SEC));
-        assert_eq!(limit(Story, false, false, false, true), Some(STORY_SEC));
-        // As up to 0.5.2.
-        assert_eq!(limit(Everyday, false, true, true, false), None);
-        assert_eq!(limit(Story, false, true, false, false), None);
-        assert_eq!(limit(Story, true, false, false, false), Some(POST_MISSION_GRACE_SEC));
-    }
-
-    #[test]
-    fn overrides_and_blends_get_the_longer_limit() {
-        let policy = |hold: Hold, held, recent_mission| {
-            watchdog_policy(1, 0, 0, false, &hold, held, recent_mission, false, false, true).map(|l| l.0)
-        };
-        let over = Hold { override_type: 3, ..Hold::NONE };
-        let blend = Hold { blend: Some((3, 4, 0)), ..lock(5) };
-        assert_eq!(policy(over, HeldType::Seasonal, true), Some(IDLE_SCRIPT_SEC));
-        assert_eq!(policy(blend, HeldType::Seasonal, false), Some(IDLE_SCRIPT_SEC));
-        assert_eq!(policy(over, HeldType::Story, false), Some(STORY_SEC));
-    }
-
-    #[test]
-    fn a_hold_counts_only_while_it_stands_and_the_clock_runs() {
-        let now = Instant::now();
-        let mut watch = HoldWatch::default();
-        let tick = |watch: &mut HoldWatch, hold: Hold, limit, running| {
-            watch.see(hold, now);
-            watch.outlasted(limit, running, 1.0)
-        };
-        for _ in 0..9 {
-            assert!(!tick(&mut watch, lock(5), Some(10.0), true));
-        }
-        assert!(!tick(&mut watch, lock(5), Some(10.0), false), "a stopped clock does not count");
-        assert!(!tick(&mut watch, lock(6), Some(10.0), true), "another type starts anew");
-        for _ in 0..8 {
-            assert!(!tick(&mut watch, lock(6), Some(10.0), true));
-        }
-        assert!(!tick(&mut watch, lock(6), None, true), "an owner starts it anew");
-        for _ in 0..9 {
-            assert!(!tick(&mut watch, lock(6), Some(10.0), true));
-        }
-        assert!(tick(&mut watch, lock(6), Some(10.0), true));
-        // A blend that a script moves never stands.
-        for i in 0..50 {
-            let hold = Hold { blend: Some((3, 4, i)), ..Hold::NONE };
-            assert!(!tick(&mut watch, hold, Some(2.0), true));
-        }
-    }
-
-    #[test]
-    fn a_running_script_keeps_its_weather() {
-        let start = Instant::now();
-        let at = |sec| start + Duration::from_secs(sec);
-        let mut watch = HoldWatch::default();
-        watch.see(lock(5), at(0));
-        assert!(watch.outlasted(Some(1.0), true, 1.0));
-        // Not gone: no script set it again, and it counts anew.
-        watch.see(lock(5), at(1));
-        assert!(watch.kept.is_none() && watch.outlasted(Some(1.0), true, 1.0));
-        watch.let_go(at(1));
-        // Set again a second later: it has an owner after all.
-        watch.see(Hold::NONE, at(1));
-        watch.see(lock(5), at(2));
-        assert!(watch.kept.is_some());
-        for sec in 2..60 {
-            watch.see(lock(5), at(sec));
-            assert!(!watch.outlasted(Some(1.0), true, 1.0));
-        }
-        // The script has ended: the next lock of the same type counts again.
-        let gone = 60 + SET_AGAIN_WINDOW.as_secs();
-        watch.see(Hold::NONE, at(gone));
-        assert!(watch.kept.is_none());
-        watch.see(lock(5), at(gone + 1));
-        assert!(watch.outlasted(Some(1.0), true, 1.0));
-        watch.let_go(at(gone + 1));
-        // One that comes much later is a new one.
-        watch.see(Hold::NONE, at(gone + 2));
-        watch.see(lock(5), at(gone + 1) + SET_AGAIN_WINDOW);
-        assert!(watch.kept.is_none());
-    }
-
-    #[test]
-    fn a_hold_set_after_the_mission_is_not_left_by_it() {
-        let start = Instant::now();
-        let end = start + Duration::from_secs(5);
-        let mut watch = HoldWatch::default();
-        assert!(!watch.there_at(Some(end)), "nothing holds the weather");
-        watch.see(lock(11), start);
-        assert!(watch.there_at(Some(end)) && !watch.there_at(None));
-        watch.see(lock(11), end + Duration::from_secs(1));
-        assert!(watch.there_at(Some(end)), "it was there before");
-        watch.see(lock(12), end + Duration::from_secs(1));
-        assert!(!watch.there_at(Some(end)));
-    }
-
-    #[test]
-    fn ordinary_weather_is_known_and_the_rest_is_the_storys() {
-        fn joaat(name: &str) -> u32 {
-            let mut h = name.bytes().fold(0u32, |h, b| {
-                let h = h.wrapping_add(u32::from(b));
-                let h = h.wrapping_add(h << 10);
-                h ^ (h >> 6)
-            });
-            h = h.wrapping_add(h << 3);
-            h ^= h >> 11;
-            h.wrapping_add(h << 15)
-        }
-        // The title's 17 base types in their order, by name.
-        let base = [
-            "highpressure", "sunny", "misty", "fog", "clouds", "overcast", "dark_overcast", "drizzle", "rain",
-            "thunder", "thunderstorm", "hurricane", "shower", "hail", "sandstorm", "clear", "am_overcast_light",
-        ];
-        for name in base {
-            let story = matches!(name, "hurricane" | "hail" | "sandstorm");
-            assert!(KINDS.iter().any(|k| k.0 == joaat(name)), "{name} is not known");
-            assert_eq!(is_everyday(joaat(name)), !story, "{name}");
-        }
-        for kind in [0x320D_0951, 0x6515_D1FA, 0, 0xDEAD_BEEF] {
-            assert!(!is_everyday(kind), "{kind:#x}");
-        }
-        for (i, a) in KINDS.iter().enumerate() {
-            assert!(KINDS[..i].iter().all(|b| a.0 != b.0), "{} twice", a.1);
-        }
-    }
-
-    #[test]
-    fn a_types_kind_is_read_without_trusting_the_table() {
-        let sunny = 0x614A_1F91_u32;
-        let mut record = [0u64; 7];
-        record[0] = 0x0123_4567;
-        let at = |r: &[u64; 7]| r.as_ptr() as usize;
-        assert_eq!(record_kind(at(&record), true), Some(0x0123_4567), "a base type is its own kind");
-        assert_eq!(record_kind(at(&record), false), None, "not filled in yet");
-        record[6] = &raw const sunny as u64;
-        assert_eq!(record_kind(at(&record), true), Some(sunny));
-        assert_eq!(record_kind(at(&record), false), Some(sunny));
-        // Pointers that lead nowhere: the first page, and above the user's half.
-        for stale in [0x10, 0xFFFF_8000_0000_0000] {
-            record[6] = stale;
-            assert_eq!(record_kind(at(&record), true), None);
-        }
-        assert_eq!(record_kind(0x1000, true), None, "the table itself is gone");
-    }
-
-    #[test]
-    fn the_log_names_changes_and_long_standstills() {
-        let mut log = WeatherLog::default();
-        assert_eq!(log.step(7, true, 1.0), None);
-        assert_eq!(log.step(7, true, 1.0), None);
-        assert_eq!(log.step(7, true, 1.0), Some(Note::Changed { from: None, stood: 3.0 }));
-        // A flicker is no change.
-        assert_eq!(log.step(8, true, 2.0), None);
-        assert_eq!(log.step(7, true, 1.0), None);
-        assert_eq!(log.step(8, true, 2.0), None);
-        assert_eq!(log.step(8, false, 1.0), Some(Note::Changed { from: Some(7), stood: 6.0 }));
-        // Then at 20, 40, 80 minutes.
-        let mut noted = Vec::new();
-        for min in 1..=100 {
-            if let Some(note) = log.step(8, min > 15, 60.0) {
-                noted.push(note);
-            }
-        }
-        let still = |stood, roamed| Note::StandsStill { stood, roamed };
-        assert_eq!(noted, [still(STANDS_STILL_SEC, 300.0), still(2400.0, 1500.0), still(4800.0, 3900.0)]);
-    }
-
-    #[test]
-    fn the_log_says_what_holds_the_weather() {
-        assert_eq!(held_by(&Hold::NONE, -1, 0, false), "the schedule");
-        let hold = Hold { force: 1, frozen: 1, override_type: 3, blend: Some((4, 5, 0)) };
-        assert_eq!(
-            held_by(&hold, 8, 0, true),
-            "a script's lock on #1, a script's freeze, a script's override with #3, a script's blend of #4 and #5, \
-             a timed change to #8, a wait for the schedule to catch up"
-        );
-        assert_eq!(held_by(&Hold::NONE, 8, 1, false), "the way back to the schedule over #8");
-        assert_eq!([hhmm(0.0), hhmm(0.5), hhmm(0.77), hhmm(1.0)], ["00:00", "12:00", "18:29", "24:00"]);
-    }
-
-    #[test]
-    fn season_map_distinguishes_seasonal_and_scripted_only_weather() {
-        let mut map = RuntimeSeasonMap {
-            b_to_a: [-1; MAX_WEATHER_TYPES],
-            a_to_b: [[-1; MAX_SUBSEASONS]; MAX_WEATHER_TYPES],
-            in_schedule: [false; MAX_WEATHER_TYPES],
-            any_populated: false,
-        };
-        // Unpopulated map never falsely flags weather as scripted-only.
-        assert!(!map.is_scripted_only_weather(42));
-        map.in_schedule[3] = true;
-        map.any_populated = true;
-        assert!(!map.is_scripted_only_weather(3));
-        assert!(map.is_scripted_only_weather(42));
-        assert!(!map.is_scripted_only_weather(-1));
-        assert!(!map.is_scripted_only_weather(MAX_WEATHER_TYPES as i32));
     }
 }

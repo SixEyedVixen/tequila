@@ -59,7 +59,7 @@ export type LaunchOptions = Omit<BaseLaunchOptions, 'mipBias'> & {
   prepareMode: 'fast' | 'balanced' | 'full'
 }
 
-export type LaunchControlType = 'segmented' | 'select' | 'toggle' | 'integer' | 'bias' | 'dll'
+export type LaunchControlType = 'segmented' | 'select' | 'toggle' | 'integer' | 'decimal' | 'bias' | 'dll'
 
 export interface LaunchFieldMeta {
   key: keyof LaunchOptions
@@ -92,6 +92,55 @@ export const nativeNotes: Record<string, string> = {
   prepareMode: 'For the classic engine. The native one prepares itself before play.',
   // settings.ini
   rr_mode: noNativeEffect,
+  // The gyro and the weather fix's own options are the classic engine's.
+  dsGyro: noNativeEffect,
+  dsGyroActivation: noNativeEffect,
+  dsGyroDriving: noNativeEffect,
+  dsGyroSpace: noNativeEffect,
+  dsGyroX: noNativeEffect,
+  dsGyroY: noNativeEffect,
+  dsGyroInvertY: noNativeEffect,
+  dsGyroSmoothing: noNativeEffect,
+  dsGyroTightening: noNativeEffect,
+  dsGyroDeadzone: noNativeEffect,
+  dsGyroAccel: noNativeEffect,
+  dsGyroTouch: noNativeEffect,
+  dsGyroSteering: noNativeEffect,
+  dsGyroSteeringSens: noNativeEffect,
+  dsGyroSteeringDeadzone: noNativeEffect,
+  dsGyroSteeringLock: noNativeEffect,
+  weather_seasons: noNativeEffect,
+  season_days: noNativeEffect,
+  shuffle_season: noNativeEffect,
+  rain_chance: noNativeEffect,
+  rain_length: noNativeEffect,
+  new_season_after: noNativeEffect,
+  dry_season_rain: noNativeEffect,
+  sleep_delay: noNativeEffect,
+  hurricanes: noNativeEffect,
+  storms: noNativeEffect,
+  rain_where: noNativeEffect,
+  fog: noNativeEffect,
+  clouds: noNativeEffect,
+  falling_snow: noNativeEffect,
+  snow_in_dry_weather: noNativeEffect,
+  snow_instead_of_rain: noNativeEffect,
+  white_christmas: noNativeEffect,
+  snow_in_missions: noNativeEffect,
+  weathers_from: noNativeEffect,
+  mission_weathers: noNativeEffect,
+  weather_preview: noNativeEffect,
+  weather_pick: noNativeEffect,
+  day_length: noNativeEffect,
+  night_length: noNativeEffect,
+  season_winter_1: noNativeEffect,
+  season_winter_2: noNativeEffect,
+  season_spring_1: noNativeEffect,
+  season_spring_2: noNativeEffect,
+  season_summer_1: noNativeEffect,
+  season_summer_2: noNativeEffect,
+  season_autumn_1: noNativeEffect,
+  season_autumn_2: noNativeEffect,
 }
 
 export const launchFields: LaunchFieldMeta[] = [
@@ -301,6 +350,141 @@ export const launchFields: LaunchFieldMeta[] = [
     label: 'Skip Intro Movies',
     description: 'Jumps straight past startup logos to the title screen.',
     control: 'toggle',
+  },
+  {
+    key: 'dsGyro',
+    label: 'Gyroscope Aiming',
+    description: 'Turn your controller (DualShock 4, DualSense, or SDL motion pad) to steer the camera. Applies on next launch.',
+    control: 'toggle',
+  },
+  {
+    key: 'dsGyroActivation',
+    label: 'Gyro Activation',
+    description: 'When on-foot and passenger gyro aiming is active.',
+    control: 'select',
+    choices: [['l2_hold', 'Hold L2 (Aim)'], ['weapon', 'When Holding Weapon'], ['l2_or_weapon', 'Hold L2 or Weapon'], ['always_on', 'Always On']],
+  },
+  {
+    key: 'dsGyroDriving',
+    label: 'Driving Gyro',
+    description: 'How gyro activates when driving or piloting a vehicle (passengers follow Gyro Activation).',
+    control: 'select',
+    choices: [['r3_toggle', 'R3 Toggle'], ['l2_hold', 'L2 Hold'], ['off', 'Off']],
+  },
+  {
+    key: 'dsGyroSpace',
+    label: 'Gyro Space',
+    description: 'Player Space turns around gravity with local pitch; World Space projects both axes; Local uses raw controller axes.',
+    control: 'select',
+    choices: [['player', 'Player Space'], ['world', 'World Space'], ['local', 'Local Pad']],
+  },
+  {
+    key: 'dsGyroX',
+    label: 'Gyro Horizontal Sensitivity',
+    description: 'Adjust how far the camera turns left and right.',
+    control: 'integer',
+    min: 1,
+    max: 300,
+    unit: '%',
+    placeholder: '100',
+  },
+  {
+    key: 'dsGyroY',
+    label: 'Gyro Vertical Sensitivity',
+    description: 'Adjust how far the camera moves up and down.',
+    control: 'integer',
+    min: 1,
+    max: 300,
+    unit: '%',
+    placeholder: '100',
+  },
+  {
+    key: 'dsGyroInvertY',
+    label: 'Invert Gyro Vertical Axis',
+    description: 'Reverse vertical gyro movement. The physical stick is unchanged.',
+    control: 'toggle',
+  },
+  {
+    key: 'dsGyroSmoothing',
+    label: 'Gyro Smoothing',
+    description: 'Smoothing window in milliseconds. Higher values reduce jitter and add slight delay.',
+    control: 'integer',
+    min: 0,
+    max: 50,
+    unit: 'ms',
+    placeholder: '10',
+  },
+  {
+    key: 'dsGyroTightening',
+    label: 'Small Movement Stabilization',
+    description: 'Gently softens slow hand tremor below this angular speed without locking small aims.',
+    control: 'decimal',
+    min: 0,
+    max: 20,
+    unit: '°/s',
+    placeholder: '3',
+  },
+  {
+    key: 'dsGyroDeadzone',
+    label: 'Gyro Speed Deadzone',
+    description: 'Stops camera motion at or below this angular speed.',
+    control: 'decimal',
+    min: 0,
+    max: 5,
+    unit: '°/s',
+    placeholder: '0.5',
+  },
+  {
+    key: 'dsGyroAccel',
+    label: 'Gyro Acceleration',
+    description: 'Boosts sensitivity during fast controller turns (1× keeps speed linear; higher values ramp up to that multiplier).',
+    control: 'decimal',
+    min: 1,
+    max: 4,
+    unit: '×',
+    placeholder: '1',
+  },
+  {
+    key: 'dsGyroTouch',
+    label: 'Touchpad Gyro Gate',
+    description: 'Only turn the camera while a finger touches the DualSense or DualShock 4 touchpad.',
+    control: 'toggle',
+  },
+  {
+    key: 'dsGyroSteering',
+    label: 'Gyro Steering',
+    description: 'Tilt your DualSense or DualShock 4 to steer vehicles. Two-finger touchpad tap recenters.',
+    control: 'toggle',
+  },
+  {
+    key: 'dsGyroSteeringSens',
+    label: 'Steering Sensitivity',
+    description: 'How sharply tilting the controller turns the wheel.',
+    control: 'decimal',
+    min: 0.2,
+    max: 5,
+    unit: '×',
+    placeholder: '1',
+  },
+  {
+    key: 'dsGyroSteeringDeadzone',
+    label: 'Steering Deadzone',
+    description: 'Tilt angle around center that does not steer.',
+    control: 'decimal',
+    min: 0,
+    max: 15,
+    unit: '°',
+    placeholder: '1.5',
+  },
+  {
+    key: 'dsGyroSteeringLock',
+    label: 'Steering Lock Angle',
+    description: 'Tilt angle in degrees for full steering lock at 1× sensitivity.',
+    control: 'integer',
+    min: 10,
+    max: 90,
+    unit: '°',
+    placeholder: '45',
   },
   {
     key: 'weatherFix',
@@ -598,6 +782,26 @@ export const dualsenseFields: string[] = [
   'dsHapticsLog',
 ]
 
+/** Gyro aiming and steering, shown on the Controls page. */
+export const gyroFields: string[] = [
+  'dsGyro',
+  'dsGyroActivation',
+  'dsGyroDriving',
+  'dsGyroSpace',
+  'dsGyroX',
+  'dsGyroY',
+  'dsGyroInvertY',
+  'dsGyroSmoothing',
+  'dsGyroTightening',
+  'dsGyroDeadzone',
+  'dsGyroAccel',
+  'dsGyroTouch',
+  'dsGyroSteering',
+  'dsGyroSteeringSens',
+  'dsGyroSteeringDeadzone',
+  'dsGyroSteeringLock',
+]
+
 /** Post-processing & screen effect toggles shown under Graphics. */
 export const postfxFields: string[] = [
   'motion_blur',
@@ -633,6 +837,13 @@ export const upscalingTabFields: string[] = [
 
 /** Game & everyday paths tab (launch preference + core user directories). */
 export const gameTabLaunchFields: string[] = ['engine', 'skipIntro', 'weatherFix']
+/** The weather fix's own options (settings.ini, live in F10), in groups on the Game page. */
+export const weatherGroups: [string, string[]][] = [
+  ['Seasons', ['weather_seasons', 'season_days', 'shuffle_season', 'new_season_after', 'season_winter_1', 'season_winter_2', 'season_spring_1', 'season_spring_2', 'season_summer_1', 'season_summer_2', 'season_autumn_1', 'season_autumn_2']],
+  ['Weather', ['rain_fix', 'rain_chance', 'rain_length', 'rain', 'storms', 'fog', 'clouds', 'rain_where', 'dry_season_rain', 'hurricanes', 'weathers_from', 'mission_weathers', 'weather_pick', 'weather_preview']],
+  ['Snow', ['falling_snow', 'snow_in_dry_weather', 'snow_instead_of_rain', 'white_christmas', 'snow_in_missions']],
+  ['Time', ['day_length', 'night_length', 'sleep_delay']],
+]
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */

@@ -19,6 +19,8 @@ import {
   aspectRatios,
   gameTabLaunchFields,
   dualsenseFields,
+  gyroFields,
+  weatherGroups,
   gameTabPathKeys,
   graphicsTabFields,
   icons,
@@ -2622,6 +2624,11 @@ function renderKeybindsTab(): string {
     </div>
 
     <div class="adv-section">
+      <h3 class="adv-section-title">Gyro aiming</h3>
+      <div class="flat-rows">${gyroFields.map(renderFieldByKey).join('')}</div>
+    </div>
+
+    <div class="adv-section">
       <h3 class="adv-section-title">Mouse, Aim &amp; Sprint</h3>
       <div class="flat-rows">
         <div class="setting-row">
@@ -2864,6 +2871,11 @@ function drawSettingsTabContent(): void {
       <div class="flat-rows">
         ${gameTabLaunchFields.map(renderFieldByKey).join('')}
       </div>
+      ${weatherGroups.map(([title, keys]) => `
+      <div class="adv-section">
+        <h3 class="adv-section-title">${esc(title)}</h3>
+        <div class="flat-rows">${keys.map(renderFieldByKey).join('')}</div>
+      </div>`).join('')}
       ${renderAppearanceSection()}
       ${renderDiscordRpcSection()}
       <div class="adv-section">

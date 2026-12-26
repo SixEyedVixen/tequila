@@ -16,6 +16,9 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
 - **Whiskey** (`nerofrizzy`, GPL-3.0-or-later): core v0.4.0 performance, streaming, shader, and submission optimization work, subrender worker expansion, and paired shadow improvements.
 - **NEAT** (`clemthohere/NEAT-Xbox-compatibility-layer`, v0.2.0, GPL-3.0-or-later): opt-in raw sun and lamp shadows for Ray Reconstruction and the RR guide decode fix.
 - **larp-weather-fix** (`sov87`, GPL-3.0-or-later, via larp-more-better): the weather cycle fix.
+- **Dynamic Weather & Seasons** by **kGierek** (`kGierek/dynamic-weather-seasons`, v0.7.1, and the `weather-0.7.0` branch of `kGierek/vodka`, GPL-3.0-or-later): seasons, weather shares, hurricanes, falling snow and the F10 weather options (`apps/larp/src/weather.rs`, `weather/climate.rs`, `sky.rs`, `snow.rs`).
+- **Rain Fix** by **Enlil**, after KetcappDev's Larp Universal Rain Fix (MIT).
+- **Gyro aiming and steering** by **SixEyedVixen** (GPL-3.0-or-later): `crates/larp-hle/src/modules/gameinput/gyro.rs`.
 - **Beer** (`readmet3xt-lab/Beer-by-Foxhound`), **Darner** (`tyr0nsur/Darner`) and **DarlingLucia** (GPL-3.0-or-later): smaller fixes adapted in earlier releases.
 
 ## Libraries & Community Contributions

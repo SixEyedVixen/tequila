@@ -30,28 +30,26 @@ export const LAUNCHER_LANGUAGES: readonly [Language, string][] = [
 type Locale = Exclude<Language, 'auto'>
 type Messages = Readonly<Record<string, string>>
 
-const merge = async (base: Promise<{ default: Messages }>, extra: Promise<{ default: Messages }>): Promise<Messages> => {
-  const [a, b] = await Promise.all([base, extra])
-  return { ...a.default, ...b.default }
-}
+const merge = async (...parts: Promise<{ default: Messages }>[]): Promise<Messages> =>
+  Object.assign({}, ...(await Promise.all(parts)).map(part => part.default))
 
 // Load only the language the player needs.
 const catalogs: Record<Locale, () => Promise<Messages>> = {
   en: async () => ({}),
-  'ar': () => merge(import('./locales/ar'), import('./locales/tequila/ar')),
-  'zh-CN': () => merge(import('./locales/zh-CN'), import('./locales/tequila/zh-CN')),
-  'zh-TW': () => merge(import('./locales/zh-TW'), import('./locales/tequila/zh-TW')),
-  'es': () => merge(import('./locales/es'), import('./locales/tequila/es')),
-  'pt-BR': () => merge(import('./locales/pt-BR'), import('./locales/tequila/pt-BR')),
-  'pt-PT': () => merge(import('./locales/pt-PT'), import('./locales/tequila/pt-PT')),
-  'fr': () => merge(import('./locales/fr'), import('./locales/tequila/fr')),
-  'de': () => merge(import('./locales/de'), import('./locales/tequila/de')),
-  'ru': () => merge(import('./locales/ru'), import('./locales/tequila/ru')),
-  'it': () => merge(import('./locales/it'), import('./locales/tequila/it')),
-  'pl': () => merge(import('./locales/pl'), import('./locales/tequila/pl')),
-  'tr': () => merge(import('./locales/tr'), import('./locales/tequila/tr')),
-  'ja': () => merge(import('./locales/ja'), import('./locales/tequila/ja')),
-  'ko': () => merge(import('./locales/ko'), import('./locales/tequila/ko')),
+  'ar': () => merge(import('./locales/custom/ar'), import('./locales/ar'), import('./locales/tequila/ar')),
+  'zh-CN': () => merge(import('./locales/custom/zh-CN'), import('./locales/zh-CN'), import('./locales/tequila/zh-CN')),
+  'zh-TW': () => merge(import('./locales/custom/zh-TW'), import('./locales/zh-TW'), import('./locales/tequila/zh-TW')),
+  'es': () => merge(import('./locales/custom/es'), import('./locales/es'), import('./locales/tequila/es')),
+  'pt-BR': () => merge(import('./locales/custom/pt-BR'), import('./locales/pt-BR'), import('./locales/tequila/pt-BR')),
+  'pt-PT': () => merge(import('./locales/custom/pt-PT'), import('./locales/pt-PT'), import('./locales/tequila/pt-PT')),
+  'fr': () => merge(import('./locales/custom/fr'), import('./locales/fr'), import('./locales/tequila/fr')),
+  'de': () => merge(import('./locales/custom/de'), import('./locales/de'), import('./locales/tequila/de')),
+  'ru': () => merge(import('./locales/custom/ru'), import('./locales/ru'), import('./locales/tequila/ru')),
+  'it': () => merge(import('./locales/custom/it'), import('./locales/it'), import('./locales/tequila/it')),
+  'pl': () => merge(import('./locales/custom/pl'), import('./locales/pl'), import('./locales/tequila/pl')),
+  'tr': () => merge(import('./locales/custom/tr'), import('./locales/tr'), import('./locales/tequila/tr')),
+  'ja': () => merge(import('./locales/custom/ja'), import('./locales/ja'), import('./locales/tequila/ja')),
+  'ko': () => merge(import('./locales/custom/ko'), import('./locales/ko'), import('./locales/tequila/ko')),
 }
 
 const STORAGE_KEY = 'tequila.language'

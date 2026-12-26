@@ -490,8 +490,12 @@ pub fn run(
     crate::hooks::population(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    // The season of the last session, kept beside settings.ini.
+    crate::weather::keep_season_in(larp_hle::runtime::title().settings_file().with_file_name("weather-season.txt"));
     crate::weather::install(&hash, image.base());
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
+    crate::sky::install(&hash, image.base());
+    larp_hle::settings::set_weather_hook(crate::weather::installed());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hair::install(image.base(), image.info().size_of_image as usize);
     // The ripples and foam of small waters against their turn of every frame

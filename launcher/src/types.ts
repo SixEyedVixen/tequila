@@ -77,6 +77,22 @@ export interface LaunchOptions {
   dsHapticsGainDb: number | null
   dsSpeakerGainDb: number | null
   dsHapticsLog: boolean
+  dsGyro: boolean
+  dsGyroActivation: string
+  dsGyroDriving: string
+  dsGyroSpace: string
+  dsGyroX: number | null
+  dsGyroY: number | null
+  dsGyroInvertY: boolean
+  dsGyroSmoothing: number | null
+  dsGyroTightening: number | null
+  dsGyroDeadzone: number | null
+  dsGyroAccel: number | null
+  dsGyroTouch: boolean
+  dsGyroSteering: boolean
+  dsGyroSteeringSens: number | null
+  dsGyroSteeringDeadzone: number | null
+  dsGyroSteeringLock: number | null
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string

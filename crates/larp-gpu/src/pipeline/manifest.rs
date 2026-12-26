@@ -212,6 +212,13 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_WEATHER_FIX",
     "LARP_WEATHER_LOCK_LIMIT",
     "LARP_RAIN_FIX",
+    // The weather fix's season, rain and status options (`apps/larp` `weather`):
+    // game logic only, no pipeline reads them.
+    "LARP_WEATHER_RAIN",
+    "LARP_WEATHER_SEASON",
+    "LARP_WEATHER_SEASON_DAYS",
+    "LARP_WEATHER_STATUS",
+    "LARP_WEATHER_YEAR_DAYS",
     "LARP_VSYNC",
     "LARP_NO_TEARING",
     "LARP_PERF_OVERLAY",
@@ -916,7 +923,7 @@ const RUNTIME_ONLY: &[&str] = &[
 ];
 /// Nor do those with these prefixes.
 /// (`LARP_RECOMP_*`: the per-subsystem `larp-recomp` overrides of `LARP_RECOMP`.)
-const RUNTIME_ONLY_PREFIXES: [&str; 4] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP", "LARP_RECOMP_"];
+const RUNTIME_ONLY_PREFIXES: [&str; 5] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP", "LARP_RECOMP_", "LARP_DS_GYRO"];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1622,6 +1629,8 @@ mod tests {
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_HIDE_PIPELINE_BANNER",
             "LARP_GAME_LANGUAGE", "LARP_WEATHER_FIX", "LARP_WEATHER_LOCK_LIMIT", "LARP_RAIN_FIX", "LARP_VSYNC", "LARP_NO_TEARING", "larp_log", "PATH", "LARPX",
+            "LARP_WEATHER_RAIN", "LARP_WEATHER_SEASON", "LARP_WEATHER_SEASON_DAYS",
+            "LARP_WEATHER_STATUS", "LARP_WEATHER_YEAR_DAYS",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
@@ -1682,6 +1691,10 @@ mod tests {
             "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND",
             "LARP_CREATE_REPEATS",
             "LARP_FRAME_RATE", "LARP_MEM_LOG", "LARP_LOG_FILE",
+            "LARP_DS_GYRO", "LARP_DS_GYRO_ACTIVATION", "LARP_DS_GYRO_DRIVING", "LARP_DS_GYRO_SPACE",
+            "LARP_DS_GYRO_X", "LARP_DS_GYRO_Y", "LARP_DS_GYRO_INVERT_Y",
+            "LARP_DS_GYRO_SMOOTHING", "LARP_DS_GYRO_TIGHTENING", "LARP_DS_GYRO_DEADZONE",
+            "LARP_DS_GYRO_ACCEL", "LARP_DS_GYRO_ACCEL_MIN", "LARP_DS_GYRO_ACCEL_MAX",
             "LARP_TRANSITION_RUNS", "LARP_COALESCE_LIST_BARRIERS",
             "LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_XESS_PATH",
             "LARP_STRIPED_SWEEP", "LARP_UPLOAD_TAILS",

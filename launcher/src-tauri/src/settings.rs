@@ -615,7 +615,11 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
         }
     }
 
-    for (page, section) in [(Page::Picture, "picture"), (Page::Untested, "untested")] {
+    for (page, section) in [
+        (Page::Picture, "picture"),
+        (Page::Untested, "untested"),
+        (Page::Weather, "weather"),
+    ] {
         let additions: Vec<_> = SETTINGS
             .iter()
             .filter_map(|def| {
@@ -1011,6 +1015,20 @@ mod tests {
         fs::create_dir(path(dir)).unwrap();
         assert!(restore_settings_backup(dir).is_err());
         assert_eq!(fs::read(backup_path(dir)).unwrap(), b"original");
+    }
+
+    #[test]
+    fn weather_settings_are_written_to_their_section() {
+        let changes = Values::from([
+            ("weather_seasons".into(), "random jumps".into()),
+            ("rain_fix".into(), "on".into()),
+            ("first_person".into(), "off".into()),
+        ]);
+        let text = rewrite("", &changes).unwrap();
+        assert!(text.contains("[weather]"), "{text}");
+        assert_eq!(parse(&text), changes);
+        // An override saved before the rain fix moved to the weather page still counts.
+        assert_eq!(parse("[picture]\nrain_fix = off\n")["rain_fix"], "off");
     }
 
     #[test]

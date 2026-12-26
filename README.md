@@ -9,6 +9,8 @@
 > **Free and open-source, GPL-3.0-or-later** ([LICENSE](LICENSE)). Tequila builds on earlier open-source projects: where the code comes from and who made what is in [ATTRIBUTION.md](ATTRIBUTION.md).  
 > **No game files, copyrighted assets, or proprietary NVIDIA/AMD/Intel runtime DLLs are distributed in this repository or its releases.**
 
+> **This fork** adds gyro aiming (DualShock 4, DualSense, SDL motion pads) and Dynamic Weather & Seasons with an F10 Weather page to Tequila v0.7.1: see [docs/gyro-weather.md](docs/gyro-weather.md). It is not an official Tequila release; the launcher's one-click update installs the official one, which has neither.
+
 ## Community & Support
 
 - **Chat, updates & support:** [Tequila on Fluxer](https://fluxer.gg/bRXXJq3X)
