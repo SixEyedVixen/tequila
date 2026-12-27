@@ -202,6 +202,8 @@ pub(crate) struct MenuModel {
     pub(crate) active_tab: usize,
     pub(crate) hovered_tab: Option<usize>,
     pub(crate) page_subtitle: String,
+    /// The subtitle says how things are now (the weather), not what the page is for.
+    pub(crate) subtitle_live: bool,
     pub(crate) cursor_one_based: usize,
     pub(crate) total_items: usize,
     pub(crate) scroll_top: usize,
@@ -275,6 +277,7 @@ impl MenuModel {
         let mut limiter_text = "measuring...".to_owned();
         let mut limiter_tone = Tone::Dim;
         let mut page_subtitle = String::new();
+        let mut world: Vec<&str> = Vec::new();
         let mut cursor_one_based = 1usize;
         let mut total_items = 0usize;
 
@@ -285,6 +288,9 @@ impl MenuModel {
                         limiter_text = val.text.trim().to_owned();
                         limiter_tone = val.tone;
                     }
+                } else if row.spans.len() == 1 {
+                    // The Weather page's own lines: no counter beside them, as the subtitle has.
+                    world.extend(world_parts(&first.text));
                 } else {
                     page_subtitle = first.text.trim().to_owned();
                     if let Some(counter) = row.spans.get(1)
@@ -295,6 +301,12 @@ impl MenuModel {
                     }
                 }
             }
+        }
+
+        // The weather, season and time now say more than what the page is for.
+        let subtitle_live = !world.is_empty();
+        if subtitle_live {
+            page_subtitle = world.join("  \u{00b7}  ");
         }
 
         // Visible setting rows between r0 and r1.
@@ -425,6 +437,7 @@ impl MenuModel {
             active_tab,
             hovered_tab: None,
             page_subtitle,
+            subtitle_live,
             cursor_one_based,
             total_items,
             scroll_top,
@@ -444,6 +457,15 @@ impl MenuModel {
     pub(crate) fn selected_row(&self) -> Option<&MenuRowView> {
         self.rows.iter().find(|r| r.selected).or_else(|| self.rows.first())
     }
+}
+
+/// The weather, season and time out of one of the Weather page's lines ("Weather: Clear   Season: Winter 1"),
+/// without the word the card's heading says already. The fix's name and options are not among them.
+fn world_parts(line: &str) -> impl Iterator<Item = &str> {
+    line.split("   ").map(str::trim).filter_map(|part| {
+        let kept = ["Weather:", "Season:", "Time:"].iter().find_map(|name| part.strip_prefix(name));
+        kept.map(str::trim).filter(|part| !part.is_empty())
+    })
 }
 
 fn classify_row_control(val_text: &str, val_tone: Tone, when_text: &str) -> RowControl {
@@ -1298,7 +1320,7 @@ fn paint_settings_card(
                 sub_max_w,
                 FontStyle::Ui,
                 sub_font,
-                rgba(p.fg_muted, 225),
+                if model.subtitle_live { rgba(p.fg, 255) } else { rgba(p.fg_muted, 225) },
                 &model.page_subtitle,
             );
         }
@@ -3099,6 +3121,7 @@ impl TequilaMenuState {
             active_tab: tab,
             hovered_tab,
             page_subtitle,
+            subtitle_live: false,
             cursor_one_based: if total_items == 0 { 0 } else { cursor + 1 },
             total_items,
             scroll_top: top,
@@ -3626,6 +3649,23 @@ mod tests {
             ],
         };
         assert!(!is_settings_menu(&minimal));
+    }
+
+    #[test]
+    fn the_weather_now_takes_the_place_of_the_pages_subtitle() {
+        let mut panel = sample_panel_picture_page();
+        let plain = MenuModel::from_panel(&panel, sample_telemetry()).unwrap();
+        assert!(!plain.subtitle_live && !plain.page_subtitle.is_empty());
+        let line = |text: &str| Row { band: Band::Plain, spans: vec![Span { column: 1, text: text.into(), tone: Tone::Value }] };
+        panel.rows.insert(1, line("Weather: Shower -> Partly cloudy 40%   Season: Autumn 1"));
+        panel.rows.insert(2, line("Time: 13:58"));
+        panel.rows.insert(3, line("Dynamic Weather & Seasons   Rain fix: dry"));
+        let model = MenuModel::from_panel(&panel, sample_telemetry()).unwrap();
+        assert!(model.subtitle_live);
+        assert_eq!(model.page_subtitle, "Shower -> Partly cloudy 40%  \u{00b7}  Autumn 1  \u{00b7}  13:58");
+        // All else is as without them.
+        assert_eq!((model.total_items, model.cursor_one_based), (plain.total_items, plain.cursor_one_based));
+        assert_eq!((model.rows, model.limiter_text), (plain.rows, plain.limiter_text));
     }
 
     #[test]

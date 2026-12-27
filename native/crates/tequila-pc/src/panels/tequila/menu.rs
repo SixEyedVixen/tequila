@@ -45,7 +45,7 @@ pub(super) const HDR_FX_PAGE: usize = 1;
 const UNTESTED_PAGE: usize = 2;
 pub(super) const CONTROLS_PAGE: usize = 3;
 /// What Tequila's other way to run the game does not have.
-const WEATHER_PAGE: usize = 4;
+pub(super) const WEATHER_PAGE: usize = 4;
 const NATIVE_PAGE: usize = 5;
 pub(super) const PAGE_COUNT: usize = 6;
 const PAGE_NAMES: [&str; PAGE_COUNT] = ["Picture", "HDR & FX", "Untested", "Controls", "Weather", "Native"];
@@ -81,6 +81,8 @@ pub(super) struct Menu {
     /// A line for the next panel.
     pub(super) note: Option<String>,
     limiter_seen: u64,
+    /// The weather line as last shown: it goes on while the page is open.
+    world_seen: String,
 }
 
 /// Where Tequila has an option in its menu; new ones stand on the first page.
@@ -315,7 +317,7 @@ impl Menu {
             if self.open {
                 self.show();
             }
-        } else if self.limiter_seen != advisor::generation() {
+        } else if self.limiter_seen != advisor::generation() || (self.page == WEATHER_PAGE && self.world_seen != settings::weather::world_line()) {
             self.show();
         }
         true
@@ -559,7 +561,8 @@ impl Menu {
         let count = span(WHEN_AT + 6, format!("{}/{}", (at + 1).min(list.len()), list.len()), Tone::Dim);
         let mut rows = vec![title_bar(self.page)];
         if self.page == WEATHER_PAGE {
-            rows.extend(world_rows(&settings::weather::world_line()));
+            self.world_seen = settings::weather::world_line();
+            rows.extend(world_rows(&self.world_seen));
         }
         rows.extend([limiter_row(), row(Band::Plain, vec![span(1, about, Tone::Dim), count]), rule()]);
         for slot in 0..VISIBLE {

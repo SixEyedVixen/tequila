@@ -63,6 +63,31 @@ fn folder(name: &str) -> PathBuf {
 }
 
 #[test]
+fn f10_shows_the_weather_now_and_follows_it() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = folder("own-weather");
+    settings::load(folder.join("settings.ini"));
+    let output = [2560, 1600];
+    let was = settings::weather::world_line();
+    let mut own = Tequila { size: output, ..Tequila::default() };
+    settings::weather::set_world_line("Weather: Shower -> Partly cloudy 40%   Season: Autumn 1   Time: 13:58\nDynamic Weather & Seasons   Rain fix: dry".into());
+    own.input(f1::TOGGLE, &[]);
+    own.input(0, &[]);
+    own.menu.page = menu::WEATHER_PAGE;
+    own.menu.show();
+    let shower = seen("f10-weather", output);
+    assert!(own.input(0, &[]));
+    assert!(std::sync::Arc::ptr_eq(&shower[0].image, &seen("f10-weather", output)[0].image), "nothing new: not drawn again");
+    // The menu stands open, nobody presses anything, and the weather goes on.
+    settings::weather::set_world_line("Weather: Partly cloudy   Season: Autumn 1   Time: 14:20\nDynamic Weather & Seasons   Rain fix: dry".into());
+    assert!(own.input(0, &[]));
+    assert_ne!(shower[0].image.texels, seen("f10-weather-later", output)[0].image.texels);
+    own.menu.close(f1::TOGGLE);
+    settings::weather::set_world_line(was);
+    std::fs::remove_dir_all(folder).ok();
+}
+
+#[test]
 fn f10_opens_tequilas_menu_and_what_is_chosen_is_kept() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let folder = folder("own-menu");
