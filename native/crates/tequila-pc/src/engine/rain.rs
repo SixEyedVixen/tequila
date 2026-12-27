@@ -128,6 +128,18 @@ fn blend_rain(prev: f32, next_idx: i32, next: f32, interp: f32) -> f32 {
     }
 }
 
+/// How much of the rain falls while a wet weather and a dry one blend, `t` of the way
+/// to the next: none until the wet one is half in, all of it once it is there alone.
+/// Before that the sky is mostly the dry weather's, and it rained out of the sun.
+fn rain_share(prev: f32, next_idx: i32, next: f32, t: f32) -> f32 {
+    if next_idx < 0 || (prev > 0.0) == (next > 0.0) {
+        return 1.0;
+    }
+    let wet = if next > 0.0 { t } else { 1.0 - t };
+    // The blend has the wet weather's part in it already.
+    if wet <= 0.5 { 0.0 } else { (wet - 0.5) * 2.0 / wet }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MappedRegion {
     base: usize,
@@ -501,10 +513,13 @@ impl Types {
         } else {
             self.sample(usize::try_from(blend.next).ok()?, old, cache)?
         };
-        let amount = blend_rain(prev, blend.next, next, sanitize_interp(blend.interp));
+        let t = sanitize_interp(blend.interp);
+        let amount = blend_rain(prev, blend.next, next, t);
         if amount <= 0.0 {
             return None;
         }
+        // The patches stay on through the whole blend, so that the sky does not jump when the rain starts or ends.
+        let amount = amount * rain_share(prev, blend.next, next, t);
         let patches = [a, b];
         if patches != *old && patches.iter().any(Option::is_some) {
             for base in RAINY_BASE_TYPES {
@@ -979,7 +994,7 @@ pub(crate) fn status() -> Option<Option<f32>> {
         return None;
     }
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    Some(state.fx.map(|(_, mine)| f32::from_bits(mine)))
+    Some(state.fx.map(|(_, mine)| f32::from_bits(mine)).filter(|&falls| falls > 0.0))
 }
 
 extern "system" fn hook_update_dynamic() {
@@ -1378,6 +1393,28 @@ mod tests {
     }
 
     #[test]
+    fn it_does_not_rain_while_the_sky_is_mostly_the_dry_weathers() {
+        let world = World::new();
+        let types = world.init();
+        let mut state = State::default();
+        let mut falls = |prev, next, interp| {
+            state.update(Some(types), Some(Blend { prev, next, interp }), &world.fx);
+            // The rainy sky is there all along: only the drops wait.
+            assert_eq!(types.preset(17), types.preset(8), "{prev} -> {next} {interp}");
+            world.intensity()
+        };
+        // A shower goes over to a dry weather, and one comes in.
+        for (gone, want) in [(0.0, 0.75), (0.25, 0.375), (0.5, 0.0), (0.75, 0.0), (0.99, 0.0)] {
+            assert_eq!(falls(17, 0, gone), want, "{gone} gone");
+            assert_eq!(falls(0, 17, 1.0 - gone), want, "{gone} to come");
+        }
+        // Between two wet ones it rains on.
+        for t in [0.0, 0.5, 0.75, 1.0] {
+            assert_eq!(falls(17, 18, t), 0.75, "{t}");
+        }
+    }
+
+    #[test]
     fn wet_blend_releases_both_presets_and_fx_on_dry_or_disable() {
         let world = World::new();
         let types = world.init();
@@ -1387,7 +1424,7 @@ mod tests {
                 Some(types),
                 Some(Blend {
                     next: 0,
-                    interp: 0.5,
+                    interp: 0.25,
                     ..WET
                 }),
                 &world.fx,
@@ -1822,9 +1859,10 @@ mod tests {
         assert!(run(table, mgr, 17, 18, 0.5, 0.75) > 0);
         for _ in 0..32 {
             assert_eq!(run(table, mgr, 17, 18, 0.25, 0.75), 0);
-            assert_eq!(run(table, mgr, 18, 0, 0.5, 0.375), 0);
+            assert_eq!(run(table, mgr, 18, 0, 0.25, 0.375), 0);
+            assert_eq!(run(table, mgr, 18, 0, 0.5, 0.0), 0);
             assert_eq!(run(table, mgr, 0, u32::MAX, 0.0, -1.0), 0);
-            assert_eq!(run(table, mgr, 0, 17, 0.75, 0.5625), 0);
+            assert_eq!(run(table, mgr, 0, 17, 0.75, 0.375), 0);
         }
         // Changing either root independently must invalidate even when the
         // new address lies inside an already cached region.
