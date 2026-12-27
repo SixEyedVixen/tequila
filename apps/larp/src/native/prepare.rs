@@ -212,6 +212,9 @@ struct Far {
     made: u32,
     work: u32,
     done: u32,
+    /// Work required before play and how many of those pipelines are still missing.
+    early: u32,
+    first: u32,
 }
 
 impl Far {
@@ -224,7 +227,8 @@ impl Far {
 /// The page as `native/`'s `render/prepare.rs` has it: both have to be the same.
 #[repr(C)]
 struct Sheet {
-    far: [AtomicU32; 5],
+    /// [`Far`], in its order.
+    far: [AtomicU32; 7],
     stop: AtomicU32,
     whole: AtomicU32,
     /// The names of the driver's files, which the game's program asks for itself.
@@ -272,8 +276,8 @@ impl Shared {
     }
 
     fn far(&self) -> Far {
-        let [looked, missing, made, work, done] = std::array::from_fn(|i| self.sheet().far[i].load(Ordering::Acquire));
-        Far { looked, missing, made, work, done }
+        let [looked, missing, made, work, done, early, first] = std::array::from_fn(|i| self.sheet().far[i].load(Ordering::Acquire));
+        Far { looked, missing, made, work, done, early, first }
     }
 }
 
@@ -334,6 +338,18 @@ mod tests {
     }
 
     #[test]
+    fn the_shared_page_matches_the_native_compiler() {
+        use std::mem::offset_of;
+
+        assert_eq!(offset_of!(Sheet, far), 0);
+        assert_eq!(offset_of!(Sheet, stop), 28);
+        assert_eq!(offset_of!(Sheet, whole), 32);
+        assert_eq!(offset_of!(Sheet, len), 36);
+        assert_eq!(offset_of!(Sheet, text), 40);
+        assert_eq!(size_of::<Sheet>(), 40 + (16 << 10));
+    }
+
+    #[test]
     fn a_job_comes_through_the_command_line() {
         for log in [None, Some(PathBuf::from("C:/logs/a b.log"))] {
             let job = Job { log, ..job(Path::new("C:/games")) };
@@ -380,7 +396,7 @@ mod tests {
         // SAFETY: the handle this process inherited, and a view of all of it.
         let sheet = unsafe { &*MapViewOfFile(handle as HANDLE, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, size_of::<Sheet>()).Value.cast::<Sheet>() };
         for made in 0..=4 {
-            [100, 4, made, 40, made * 10].iter().zip(&sheet.far).for_each(|(n, to)| to.store(*n, Ordering::Release));
+            [100, 4, made, 40, made * 10, 20, 2u32.saturating_sub(made)].iter().zip(&sheet.far).for_each(|(n, to)| to.store(*n, Ordering::Release));
             std::thread::sleep(Duration::from_millis(500));
             if sheet.stop.load(Ordering::Acquire) != 0 {
                 return;
@@ -408,8 +424,8 @@ mod tests {
         };
         let heard = RefCell::new(Vec::new());
         assert!(with_sheet(other("all"), &|far| (heard.borrow_mut().push(far), true).1).unwrap());
-        assert_eq!(heard.borrow().last(), Some(&Far { looked: 100, missing: 4, made: 4, work: 40, done: 40 }));
-        assert!(heard.borrow().iter().any(|far| far.made == 2));
+        assert_eq!(heard.borrow().last(), Some(&Far { looked: 100, missing: 4, made: 4, work: 40, done: 40, early: 20, first: 0 }));
+        assert!(heard.borrow().iter().any(|far| far.made == 1 && far.first == 1));
         assert!(!with_sheet(other("all"), &|far| far.made < 1).unwrap());
         assert!(with_sheet(other("fails"), &|_| true).is_err());
     }
