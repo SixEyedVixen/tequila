@@ -100,7 +100,7 @@ fn page_of(def: &Setting) -> usize {
         (Page::Weather, _) => WEATHER_PAGE,
         (
             _,
-            "hdr" | "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white" | "gamma" | "first_person" | "first_person_fov"
+            "hdr" | "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white" | "gamma" | "first_person" | "first_person_fov" | "first_person_key"
             | "depth_of_field" | "vignette" | "aim_vignette" | "dark_edges" | "heat_haze" | "yellow_filter" | "motion_blur" | "motion_blur_limit" | "motion_blur_scale"
             | "scaling_mode" | "taa" | "sync_interval" | "panel_scale" | "perf_alerts",
         ) => HDR_FX_PAGE,
