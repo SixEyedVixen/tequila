@@ -148,8 +148,15 @@ pub struct LaunchOptions {
     pub allow_tearing: bool,
     pub vsync: bool,
     pub async_compute: bool,
-    /// Light from other surfaces keeps more of the frames before, in the native version (`LARP_STEADY_INDIRECT_LIGHT`).
+    /// Light from other surfaces keeps more of the frames before, in the native version (`LARP_STEADY_INDIRECT_LIGHT`). Off by default from 0.8.1.
     pub steady_light: bool,
+    /// Set once Steady Indirect Light was checked against the 0.8.1 opt-in default.
+    /// Missing in older files: those are switched off once by [`review_steady_light`].
+    #[serde(default)]
+    pub steady_light_reviewed: bool,
+    /// Cars and pedestrians enter ray-traced reflections from farther away (`LARP_RT_FAR_OBJECTS`). Opt-in, native only.
+    #[serde(default)]
+    pub rt_far_objects: bool,
     /// The dynamic weather fix (`LARP_WEATHER_FIX`), on by default from 0.4.4.
     pub weather_fix: bool,
     /// Opt-in sharp sun (CSM) and nighttime local shadows (`LARP_SHADOW_FIX=1`, Peacerabbit).
@@ -305,7 +312,9 @@ impl Default for LaunchOptions {
             allow_tearing: true,
             vsync: false,
             async_compute: true,
-            steady_light: true,
+            steady_light: false,
+            steady_light_reviewed: true,
+            rt_far_objects: false,
             weather_fix: true,
             sharp_shadows: false,
             weather_fix_reviewed: true,
@@ -521,6 +530,15 @@ impl Config {
                     if review_weather_fix(&mut config.launch) {
                         eprintln!(
                             "launcher: dynamic weather fix turned on: profiles before 0.4.4 saved it off by default,                              it is now on by default; it can be turned back off in Settings"
+                        );
+                    }
+                    dirty = true;
+                }
+                if !config.launch.steady_light_reviewed {
+                    if review_steady_light(&mut config.launch) {
+                        eprintln!(
+                            "launcher: steady indirect light turned off: profiles before 0.8.1 saved it on by default; \
+                             it is now opt-in and can be turned back on in Settings"
                         );
                     }
                     dirty = true;
@@ -1103,6 +1121,15 @@ fn review_weather_fix(launch: &mut LaunchOptions) -> bool {
     changed
 }
 
+/// Profiles before 0.8.1 defaulted Steady Indirect Light to on. Switch it off once on upgrade;
+/// a later explicit choice to turn it back on is kept.
+fn review_steady_light(launch: &mut LaunchOptions) -> bool {
+    launch.steady_light_reviewed = true;
+    let changed = launch.steady_light;
+    launch.steady_light = false;
+    changed
+}
+
 /// The console a new profile starts on: Series X from 12 GB cards, as larp-more-better does
 /// (it starts there on every card), Series S below, where its smaller texture pool fits.
 fn default_console() -> &'static str {
@@ -1309,6 +1336,22 @@ mod tests {
         let reloaded: Config = serde_json::from_str(&saved).unwrap();
         assert!(reloaded.launch.weather_fix_reviewed);
         assert!(!reloaded.launch.weather_fix);
+    }
+
+    #[test]
+    fn steady_light_resets_to_opt_in_once_and_keeps_later_opt_in() {
+        let mut old: Config =
+            serde_json::from_str(r#"{"launch":{"steadyLight":true}}"#).unwrap();
+        assert!(!old.launch.steady_light_reviewed);
+        assert!(review_steady_light(&mut old.launch));
+        assert_eq!((old.launch.steady_light, old.launch.steady_light_reviewed), (false, true));
+        assert!(!old.launch.rt_far_objects);
+        // A later explicit choice to turn it back on survives save and reload.
+        old.launch.steady_light = true;
+        let saved = serde_json::to_string(&old).unwrap();
+        let reloaded: Config = serde_json::from_str(&saved).unwrap();
+        assert!(reloaded.launch.steady_light_reviewed);
+        assert!(reloaded.launch.steady_light);
     }
 
     #[test]

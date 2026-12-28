@@ -72,13 +72,14 @@ pub(crate) const GRANULE: u64 = 64 << 10;
 const PER: u64 = STEP / GRANULE;
 /// The size of a heap whose granules are dealt out one by one. Small: one granule in use keeps all of it. And it costs no more: memory of the
 /// card that the processor sees takes 0.35 ms to make for each MiB and 0.25 ms to give back, in heaps of whatever size.
-const HEAP: u64 = 4 << 20;
+/// 1 MiB heaps (vodka-continued 0c36716, GPL-3.0-or-later) cut internal waste on 8-12 GiB cards without losing frame rate.
+const HEAP: u64 = 1 << 20;
 /// Frames such a heap stays with nothing in it.
 const KEPT: u64 = 300;
 /// With fewer free granules than this, heaps are made ahead of need ...
 const LOW: usize = (32 << 20) / GRANULE as usize;
-/// ... and so many empty heaps stay available at normal pressure.
-const SPARE: usize = 12;
+/// ... and so many empty heaps stay available at normal pressure (no less than [`LOW`]).
+const SPARE: usize = (48 << 20) / HEAP as usize;
 
 /// The worker's refill threshold must not undo the trim on the next round.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -94,8 +95,8 @@ impl Reserve {
         // SPARE_TUNE=0 still requests prompt trimming, always respecting the burst reserve.
         let immediate = enabled && trim_empty && prompt && !tune;
         match (enabled, pressure) {
-            (true, Pressure::Tight) => Self { spare: 4, low: 2 * tiles, immediate: true },
-            (true, Pressure::Small) => Self { spare: 6, low: 4 * tiles, immediate },
+            (true, Pressure::Tight) => Self { spare: (16 << 20) / HEAP as usize, low: 8 * tiles, immediate: true },
+            (true, Pressure::Small) => Self { spare: (24 << 20) / HEAP as usize, low: 16 * tiles, immediate },
             _ => Self { spare: SPARE, low: LOW, immediate },
         }
     }
@@ -325,6 +326,8 @@ struct Backing {
     meant: HashMap<u64, Meant>,
     /// Granules the last holder left, and in which frame.
     leaving: VecDeque<(u64, u64)>,
+    /// Granules populated by `copy_for_now` (not owned by a real buffer) that must be re-copied on reuse.
+    copied: BTreeSet<u64>,
 }
 
 /// A granule may be released, reused and released again within six frames. Only the last retirement may return its tile.
@@ -365,6 +368,7 @@ impl Backing {
                 // Clear the stale address without putting a nonexistent tile back in either pool.
                 tracing::error!(why, granule = g, "PC renderer: retiring a tile without backing");
                 self.places.remove(&g);
+                self.copied.remove(&g);
                 return true;
             }
         };
@@ -373,6 +377,7 @@ impl Backing {
             return false;
         }
         self.places.remove(&g);
+        self.copied.remove(&g);
         heap.used -= 1;
         if heap.used == 0 {
             self.empty.push_back((now, tile.0, Instant::now()));
@@ -660,6 +665,7 @@ pub(crate) struct Space {
     parts: Box<[OnceLock<Box<Part>>]>,
     shown: Box<[OnceLock<Shown>]>,
     backing: Mutex<Backing>,
+    copied_granules: AtomicUsize,
     mapper: Arc<Mapper>,
     /// Somebody is in [`Space::work`], and is to look at the books.
     worker: AtomicBool,
@@ -705,6 +711,8 @@ pub(crate) struct Counts {
     pub(crate) instead: AtomicU64,
     /// Buffers of the card's alone that lie in the title's own memory, because something needs that in the same 64 KiB.
     pub(crate) with_others: AtomicU64,
+    /// Those of them that begin in the card's memory and end in the title's.
+    in_two: AtomicU64,
     /// Blocks that came from somewhere else than the title's heaps.
     pub(crate) by_address: AtomicU64,
     /// Granules with a second address now, and constants that got none.
@@ -862,6 +870,7 @@ impl Space {
             parts: (0..SPAN / STEP).map(|_| OnceLock::new()).collect(),
             shown: (0..SHOWS).map(|_| OnceLock::new()).collect(),
             backing: Mutex::new(Backing { second, ..Backing::default() }),
+            copied_granules: AtomicUsize::new(0),
             mapper: Mapper::new(device)?,
             worker: AtomicBool::new(false),
             called: Condvar::new(),
@@ -1507,13 +1516,91 @@ impl Space {
             }
         }
         self.back_locked(&mut b, address, len, shown && !needed)?;
+        if needed && !self.backed(address, len) {
+            const TOLD: u64 = 16;
+            if self.counts.in_two.fetch_add(1, Relaxed) < TOLD {
+                tracing::warn!("space: {len} bytes at {address:#x} begin in the card's memory and end in the title's: no address of the card's has them all");
+            }
+        }
         for (g, _) in Self::touched(address, len) {
             if shown && !needed {
                 b.meant.remove(&g);
             }
+            b.copied.remove(&g);
             b.held.entry(g).or_default().users += 1;
         }
+        self.copied_granules.store(b.copied.len(), Release);
         Ok(shown && !needed)
+    }
+
+    /// Whether any granule in `[address, address + len)` is showing the title's own memory in place.
+    pub(crate) fn any_shown(&self, address: u64, len: u64) -> bool {
+        Self::holds(address, len) && Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0)
+    }
+
+    /// Whether any granule in `[address, address + len)` was populated by [`Self::copy_for_now`].
+    pub(crate) fn any_copied(&self, address: u64, len: u64) -> bool {
+        if self.copied_granules.load(Acquire) == 0 || !Self::holds(address, len) {
+            return false;
+        }
+        let b = self.lock();
+        Self::touched(address, len).any(|(g, _)| b.copied.contains(&g))
+    }
+
+    fn hold_for_copy(&self, address: u64, len: u64) -> Result<Option<Vec<(u64, u64)>>, String> {
+        let mut b = self.lock();
+        if !Self::holds(address, len) || len > STEP {
+            return Ok(None);
+        }
+        if Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0) {
+            return Ok(None);
+        }
+        self.back_locked(&mut b, address, len, false)?;
+        let end = address + len.max(1);
+        let mut writes = Vec::new();
+        for (g, _) in Self::touched(address, len) {
+            let entry = b.held.entry(g).or_default();
+            let was_free = entry.users == 0;
+            entry.users += 1;
+            if was_free || b.copied.contains(&g) {
+                b.copied.insert(g);
+                let lo = address.max(g * GRANULE);
+                let hi = end.min((g + 1) * GRANULE);
+                if hi > lo {
+                    writes.push((lo, hi - lo));
+                }
+            }
+        }
+        self.copied_granules.store(b.copied.len(), Release);
+        Ok(Some(writes))
+    }
+
+    /// The card gets a copy of bytes of streamed memory that no buffer is announced for (any more), for the lists of the frames until nobody reads them.
+    ///
+    /// Shown in place, the page would be opened by its address for good, so a buffer starting in the 64 KiB before it would have its end nowhere.
+    /// Returns `Ok(false)` when any touched granule is already shown in place so the caller can fall back to the in-place path.
+    pub(crate) fn copy_for_now(&self, address: u64, len: u64) -> Result<bool, String> {
+        if self.any_shown(address, len) {
+            return Ok(false);
+        }
+        let mut there = vec![0; len as usize];
+        if !files::copied(address, &mut there) {
+            return Err(format!("no memory of the title's to copy at {address:#x}, {len} bytes"));
+        }
+        let Some(writes) = self.hold_for_copy(address, len)? else {
+            return Ok(false);
+        };
+        let mut done = Ok(());
+        for (at, bytes) in writes {
+            let offset = (at - address) as usize;
+            // SAFETY: our own buffer slice within `there`, and the held granule is owned by `copy_for_now`.
+            if let Err(why) = unsafe { self.write(at, there[offset..].as_ptr(), bytes) } {
+                done = Err(why);
+                break;
+            }
+        }
+        self.let_go(address, len);
+        done.map(|()| true)
     }
 
     /// The buffer that lay there is gone.
@@ -1554,6 +1641,7 @@ impl Space {
             }
             b.held.remove(&g);
             if !b.meant.contains_key(&g) && b.return_tile(g, now) {
+                self.copied_granules.store(b.copied.len(), Release);
                 // Its old place in the window still shows the tile until the address is used again: nothing reads there.
                 self.set_granule(g, Tile(0));
                 self.set_also_before(g, false);
@@ -1609,7 +1697,7 @@ impl Space {
             && !self.placement.guard(limit::pressure())
         {
             // Check the player's limit as well as the current budget every 64 MiB. Leave small or busy cards to the ordinary worker.
-            if ahead % 16 == 0 && !card::memory_used().is_some_and(|[used, room]| room.saturating_sub(used) >= 6 << 30) {
+            if ahead % ((64 << 20) / HEAP) == 0 && !card::memory_used().is_some_and(|[used, room]| room.saturating_sub(used) >= 6 << 30) {
                 break;
             }
             let heap = match self.heap_to_deal(UPLOAD) {
@@ -3048,16 +3136,16 @@ mod tests {
 
     #[test]
     fn normal_pressure_keeps_the_stock_burst_reserve() {
-        assert_eq!((SPARE, LOW), (12, 512));
+        assert_eq!((SPARE, LOW), (48, 512));
         assert_eq!(LOW as u64 * GRANULE, 32 << 20);
-        assert_eq!(Reserve::for_budget(Pressure::Normal, true, true, true, true), Reserve { spare: 12, low: 512, immediate: false });
+        assert_eq!(Reserve::for_budget(Pressure::Normal, true, true, true, true), Reserve { spare: 48, low: 512, immediate: false });
     }
 
     #[test]
     fn spare_and_refill_respect_the_floors_with_every_trim_setting() {
         let original = Reserve { spare: SPARE, low: LOW, immediate: false };
         let tiles = (HEAP / GRANULE) as usize;
-        for (pressure, spare, low) in [(Pressure::Normal, 12, 8), (Pressure::Small, 6, 4), (Pressure::Tight, 4, 2)] {
+        for (pressure, spare, low) in [(Pressure::Normal, 48, 32), (Pressure::Small, 24, 16), (Pressure::Tight, 16, 8)] {
             for trim in [false, true] {
                 for prompt in [false, true] {
                     for tune in [false, true] {
@@ -3312,7 +3400,10 @@ mod tests {
     fn pressure_can_return_untouched_worker_heaps_but_not_a_live_tile() {
         let Some(gpu) = Gpu::get() else { return };
         let space = Space::new(&gpu.device).unwrap();
-        for _ in 0..14 {
+        let normal_spare = Reserve::for_budget(Pressure::Normal, true, true, true, true).spare;
+        let small_spare = Reserve::for_budget(Pressure::Small, true, true, true, true).spare;
+        let tight_spare = Reserve::for_budget(Pressure::Tight, true, true, true, true).spare;
+        for _ in 0..(normal_spare + 2) {
             assert!(space.stock(space.heap(HEAP).unwrap()));
         }
         let at = 3 << 30;
@@ -3324,13 +3415,13 @@ mod tests {
             let mut b = space.lock();
             let before = b.heaps.len();
             assert_eq!(b.empty.len(), before);
-            // One live heap and thirteen idle. Each delayed trim restarts the wait for the spares, but Tight need not wait.
+            // One live heap and normal_spare + 1 idle. Each delayed trim restarts the wait for the spares, but Tight need not wait.
             for (pressure, now, idle) in [
-                (Pressure::Normal, KEPT - 1, 13),
-                (Pressure::Normal, KEPT, 12),
-                (Pressure::Small, 2 * KEPT - 1, 12),
-                (Pressure::Small, 2 * KEPT, 6),
-                (Pressure::Tight, 2 * KEPT, 4),
+                (Pressure::Normal, KEPT - 1, normal_spare + 1),
+                (Pressure::Normal, KEPT, normal_spare),
+                (Pressure::Small, 2 * KEPT - 1, normal_spare),
+                (Pressure::Small, 2 * KEPT, small_spare),
+                (Pressure::Tight, 2 * KEPT, tight_spare),
             ] {
                 let reserve = Reserve::for_budget(pressure, true, true, true, true);
                 space.heaps_go(&mut b, now, reserve);
@@ -3338,11 +3429,11 @@ mod tests {
                 assert_eq!(b.free.len(), (idle + 1) * (HEAP / GRANULE) as usize - 1);
                 assert!(space.refill(&b, reserve).is_none());
             }
-            assert_eq!(b.empty.len(), 4);
+            assert_eq!(b.empty.len(), tight_spare);
         }
         gpu.run(|_| {});
         space.frame();
-        assert_eq!(space.counts.heaps.load(Relaxed), 5 * HEAP);
+        assert_eq!(space.counts.heaps.load(Relaxed), (tight_spare as u64 + 1) * HEAP);
         let (window, offset) = space.place(at).unwrap();
         assert_eq!(gpu.read_buffer(window, offset, 64), bytes);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
@@ -4019,5 +4110,67 @@ mod tests {
             left() < BYTES >> 21
         });
         assert!(gone, "{} MiB of {} stayed behind", left(), BYTES >> 20);
+    }
+
+    #[test]
+    fn a_copy_for_now_leaves_streamed_memory_alone() {
+        use windows::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        // SAFETY: a plain allocation.
+        let at = unsafe { VirtualAlloc(None, 4 * GRANULE as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(at, 0);
+        let bytes = bytes_of(3, 4 * GRANULE as u32);
+        // SAFETY: all of the allocation.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+        let card_reads = |address: u64, len: u64| {
+            let (buffer, place) = space.place(address).expect("a place");
+            gpu.read_buffer(buffer, place, len)
+        };
+        let input = at + 2 * GRANULE + 0xa2f0;
+        assert_eq!(space.copy_for_now(input, 7220), Ok(true));
+        assert!(space.backed(input, 7220) && space.any_copied(input, 7220) && !space.is_shown(input));
+        assert!(card_reads(input, 7220) == bytes[(input - at) as usize..][..7220]);
+        // Second unannounced range in the same 64 KiB granule must still be copied (not left as stale/uninitialized tile bytes).
+        let sibling = at + 2 * GRANULE + 0x5000;
+        assert!(space.backed(sibling, 512) && space.any_copied(sibling, 512));
+        assert_eq!(space.copy_for_now(sibling, 512), Ok(true));
+        assert_eq!(card_reads(sibling, 512), bytes[(sibling - at) as usize..][..512]);
+        // Modifying the source bytes before FRAMES elapses must be picked up when copy_for_now runs again.
+        let mut updated = vec![0x5au8; 512];
+        updated[0] = 0xa5;
+        // SAFETY: inside our own allocation.
+        unsafe { std::ptr::copy_nonoverlapping(updated.as_ptr(), sibling as *mut u8, updated.len()) };
+        assert_eq!(space.copy_for_now(sibling, 512), Ok(true));
+        assert_eq!(card_reads(sibling, 512), updated);
+        // After FRAMES frames retire the tile, copied tracking clears as well.
+        for _ in 0..FRAMES {
+            space.frame();
+        }
+        assert!(!space.any_copied(input, 7220) && !space.backed(input, 7220));
+        // A range whose granule is shown in place returns Ok(false) without overwriting the title's live memory.
+        let live = at + 3 * GRANULE;
+        space.show(live, 256, Wants::Buffer).expect("shown");
+        assert!(space.any_shown(live, 512));
+        assert_eq!(space.copy_for_now(live, 512), Ok(false));
+        space.no_longer(live, 256);
+        let (first, second, len) = (at + GRANULE + 64, at + GRANULE + 0xdc00, 19376);
+        // A real buffer holding a copied granule clears its copied bit.
+        assert_eq!(space.copy_for_now(first, 256), Ok(true));
+        assert!(space.any_copied(first, 256));
+        assert_eq!((space.hold(first, 256), space.hold(second, len)), (Ok(false), Ok(false)));
+        assert!(!space.any_copied(first, 256));
+        // SAFETY: inside the allocation.
+        unsafe { space.write(second, second as *const u8, len) }.expect("written");
+        assert!(space.backed(second, len) && card_reads(second, len) == bytes[(second - at) as usize..][..len as usize]);
+        // Only the explicit show(live, ...) check above incremented by_address.
+        assert_eq!([&space.counts.by_address, &space.counts.with_others, &space.counts.in_two].map(|n| n.load(Relaxed)), [1, 0, 0]);
+        // SAFETY: a page of our own allocation that nobody uses any more.
+        unsafe { VirtualFree((at + 2 * GRANULE) as *mut _, GRANULE as usize, MEM_DECOMMIT) }.expect("the page goes back");
+        assert!(space.copy_for_now(input, 7220).is_err());
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+        drop(space);
+        // SAFETY: our own allocation, no longer held by any OpenExistingHeapFromAddress heap.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }.expect("freed");
     }
 }

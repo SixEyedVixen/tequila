@@ -11,7 +11,7 @@
 //! * what the frames before leave of the light from other surfaces: on shelves, caps and all else that is small, and wherever the view moves, it was
 //!   forgotten after a frame or two, and soft spots of shadow or light came and went there, most of all with DLSS and Ray Reconstruction. From Beer 0.15.6
 //!   (Beer-XOF, GPL-3.0-or-later), with rules against light that stays behind vehicles from Fidelity (808squigg, GPL-3.0-or-later) and of our own;
-//!   the source says what was changed. `LARP_STEADY_INDIRECT_LIGHT=0`, a switch in the launcher, leaves the pack's own.
+//!   the source says what was changed. `LARP_STEADY_INDIRECT_LIGHT=1`, a switch in the launcher (off by default), enables it instead of the pack's own.
 //!
 //! Darner has seven more here: the five shadows of local lights (VODKA #2460) and their two filters (VODKA #4057). Tequila's packs have those
 //! already, in versions of its own that are faster, so they stay out.
@@ -31,20 +31,21 @@ static RENEWED: [(u64, &[&[u8]]); 2] = [
     (LIGHT, &[include_bytes!("../../shaders/programs/34fb51b8a0312e82.dxil")]),
 ];
 
-fn off(said: &str) -> bool {
-    let said = said.trim();
-    said == "0" || said.eq_ignore_ascii_case("off")
+fn on(said: &str) -> bool {
+    matches!(said.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
 }
 
-/// Whether the pack's own [`LIGHT`] was asked for.
+/// Whether the pack's own [`LIGHT`] runs (default: off unless `LARP_STEADY_INDIRECT_LIGHT=1`).
 fn light_stays() -> bool {
     static STAYS: OnceLock<bool> = OnceLock::new();
     *STAYS.get_or_init(|| {
-        let stays = std::env::var("LARP_STEADY_INDIRECT_LIGHT").is_ok_and(|v| off(&v));
-        if stays {
+        let enabled = std::env::var("LARP_STEADY_INDIRECT_LIGHT").is_ok_and(|v| on(&v));
+        if enabled {
+            tracing::info!("PC renderer: LARP_STEADY_INDIRECT_LIGHT is on: using steady indirect light program");
+        } else {
             tracing::info!("PC renderer: LARP_STEADY_INDIRECT_LIGHT is off: light from other surfaces keeps as few frames as the title does");
         }
-        stays
+        !enabled
     })
 }
 
@@ -105,7 +106,11 @@ fn declared(code: &[u8]) -> Option<Vec<[u32; 6]>> {
 
 /// The newer code for program `hash`, of which a pack has `code`.
 pub(super) fn of(hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> {
-    if stage != Stage::Compute || hash == LIGHT && light_stays() {
+    of_with(hash, stage, code, light_stays())
+}
+
+fn of_with(hash: u64, stage: Stage, code: &[u8], stays: bool) -> Option<&'static [u8]> {
+    if stage != Stage::Compute || hash == LIGHT && stays {
         return None;
     }
     let forms = RENEWED.iter().find(|r| r.0 == hash)?.1;
@@ -129,16 +134,18 @@ mod tests {
                 assert!(form.starts_with(b"DXBC") && u32::from_le_bytes(form[24..28].try_into().unwrap()) as usize == form.len(), "{hash:016x}");
                 assert!(!declared(form).unwrap().is_empty());
                 // Each form for its own kind of pack, whatever else is in the code there.
-                assert_eq!(of(hash, Stage::Compute, form).unwrap().as_ptr(), forms[n].as_ptr(), "{hash:016x}");
+                assert_eq!(of_with(hash, Stage::Compute, form, false).unwrap().as_ptr(), forms[n].as_ptr(), "{hash:016x}");
             }
-            assert!(of(hash, Stage::Pixel, forms[0]).is_none());
+            assert!(of_with(hash, Stage::Pixel, forms[0], false).is_none());
         }
+        let light_form = RENEWED.iter().find(|r| r.0 == LIGHT).unwrap().1[0];
+        assert!(of_with(LIGHT, Stage::Compute, light_form, true).is_none());
     }
 
     #[test]
     fn the_light_is_left_to_the_pack_only_where_that_is_asked_for() {
-        assert!(["0", " off ", "OFF"].iter().all(|said| off(said)));
-        assert!(!["", "1", "on", "00"].iter().any(|said| off(said)));
+        assert!(["1", " on ", "ON", "true", "yes"].iter().all(|said| on(said)));
+        assert!(!["", "0", "off", "false", "10"].iter().any(|said| on(said)));
     }
 
     #[test]

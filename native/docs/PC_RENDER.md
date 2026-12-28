@@ -515,6 +515,17 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
     runs below normal priority, on all of the processor's threads but two. The two share a page of memory: how many are done of how many, whether the game
     wants to begin, and at the end which files the driver and Windows have something of it in. If the game goes, the other one does, too, and one that
     gives no sign of life for two minutes before it has said how much there is to do is ended.
+  * **When the driver's compiler crashes** it takes that process with it (`broken.rs`). What is written by then stays. In the shared page each thread also
+    notes the name of what it compiles, and that outlives the process; so whoever started it starts another, which first makes what was in hand then,
+    one at a time. A pipeline it crashes on alone, too, goes on a list, `broken.txt` beside the blobs, with its name and programs, and the log says so. What is on the list
+    is not compiled, here or in play: what draws or computes with it is left out, as with one the driver refuses. The names are those of the
+    blobs and the list begins with the same card, driver and build of Direct3D, so with another driver or another program everything is tried again.
+    So that no PC stands still over such a program even once, the process looks at its own memory ten times a second (`filling.rs`). With 16 GB, or with
+    half of the PC's while less than an eighth of that is free (or Windows has less than 2 GB left to give), it ends itself with Windows' error for no memory.
+    That counts as a crash: what was in hand is made alone, and what takes as much again alone goes on the list. (4,000 pipelines on 14 threads: 1.2 GB at
+    the most, no more at the end than after the first thousand.) What is first compiled in play or beside it, after "Play now", has no such guard.
+    After 30 crashes, or three in a row that brought nothing, it is over, and the next start goes on there. Only an end by an error of
+    Windows' (0xc...) is a crash; one that was ended from outside is none.
   * How far it is goes by what is left to do and not by how many: a pipeline whose two programs the driver has just had takes it 3 ms, the first of a pair
     220 on average and one of the large programs of compute 15 seconds. The driver's time goes with the length of a program's code
     (`Pipelines::work`: so many milliseconds for each KiB, by kind), and what is expected this way was within 5 % of what it took.
@@ -1201,7 +1212,7 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_PC_JOB_LOOK=0` | the engine's workers sleep at once when there is no work; so it is by itself while a mod is loaded |
 | `LARP_PC_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |
 | `LARP_SHADER_REPLACE=0`, `LARP_SHADER_REPLACE_SKIP=<hash>,..`, `LARP_STEADY_SHADOW_EDGES=0` | the title's own programs run in the place of Tequila's: all, these, or the four of the edge of the sun's shadow (`theirs.rs`; the pack's form 82). What is then missing is compiled before play. A folder as `LARP_SHADER_REPLACE` changes nothing |
-| `LARP_STEADY_INDIRECT_LIGHT=0` | light from other surfaces keeps as few frames as the title does, by the pack's own program (`renewed.rs`), and flashes in soft spots on small things. Steady Indirect Light in the launcher |
+| `LARP_STEADY_INDIRECT_LIGHT=1` | opts into the updated indirect light program (`renewed.rs`) to reduce flashing soft spots on small surfaces. Off by default from 0.8.1; Steady Indirect Light in the launcher |
 | `LARP_PC_RENDER_LEAN_LISTS=0` | a list for graphics begins with a wait for everything again, though the one before it ended with one, and textures go home and back where the engine only splits a list |
 | `LARP_PC_RENDER_EXACT_WAITS=0` | every wait the engine asks for is one for everything |
 | `LARP_PAIRED_GROUPS=0` | a group of the card does one of the engine's everywhere |

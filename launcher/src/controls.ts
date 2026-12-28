@@ -98,7 +98,7 @@ export const nativeNotes: Record<string, string> = {
 }
 
 /** Options only the native engine reads: greyed out while the classic one is chosen. */
-export const nativeOnlyFields: string[] = ['steadyLight']
+export const nativeOnlyFields: string[] = ['steadyLight', 'rtFarObjects']
 
 export const launchFields: LaunchFieldMeta[] = [
   {
@@ -346,6 +346,12 @@ export const launchFields: LaunchFieldMeta[] = [
     key: 'steadyLight',
     label: 'Steady Indirect Light',
     description: 'Keeps light reflected from walls and floors steady, so soft spots do not flash with DLSS or while the camera turns. Turn it off if light or shade trails behind vehicles (applies on next launch).',
+    control: 'toggle',
+  },
+  {
+    key: 'rtFarObjects',
+    label: 'Far RT Reflections',
+    description: 'Includes cars and pedestrians in ray-traced reflections from farther away (reduces reflection pop-in on wet roads, uses more CPU; applies on next launch).',
     control: 'toggle',
   },
   {
@@ -747,6 +753,7 @@ export const graphicsTabFields: string[] = [
   'texture_detail',
   'sharper_textures',
   'steadyLight',
+  'rtFarObjects',
   'gamma',
   'perfOverlay',
   'hidePipelineBanner',

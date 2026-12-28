@@ -7,6 +7,27 @@
 - Hurricanes end when their hours are over, whatever the rain length.
 - Both are in the classic engine and in the native version. See `docs/gyro-weather.md`.
 
+## v0.8.1 (2026-12-28) — Stability, lower VRAM fragmentation, less GI ghosting and safer shader preparation
+
+- **No shader pack rebuild required:** v0.8.0 shader packs (`render.pack`) remain compatible on NVIDIA and Intel cards.
+
+### Native version: stability and memory
+- **More resilient shader preparation:** a driver-compiler crash on one pipeline no longer stops Prepare Shaders on every start (`broken.rs`), and preparation caps its RAM use so the PC does not run out of memory (`filling.rs`). Progress is no longer double-counted after a final crash.
+- **Better VRAM behavior on 8–12 GB cards:** buffer heaps drop from 4 MiB to 1 MiB to cut fragmentation, released texture slots are batched per frame, and Windows-evicted textures are tracked via PDH (`MOVED OUT` in the overlay above 64 MiB) and moved back into fresh VRAM heaps once headroom stays steady and respects the shared-memory reserve.
+- **Shorter waits on rewritten textures:** textures rewritten repeatedly (such as video frames and small depth maps) wait at most 8 ms instead of 50 ms.
+- **Safer ray-tracing structure inputs:** streamed memory whose buffer is already gone is copied temporarily instead of pinning the page in place; unannounced sibling ranges in the same 64 KiB granule and updates in later frames are always re-copied, and live buffers or in-place pages are left untouched.
+- **Larger engine pools:** world object (3,000) and named-thing (60,000) pools are enlarged to prevent pool-full crashes.
+- **Matching null descriptors:** empty UAV and SRV slots emit matching null descriptors instead of SRV-only nulls.
+- **Low ray-traced reflections:** cars keep Medium's corner budget in Low ray-traced reflections (`LARP_RT_ROOM=0` disables it).
+- **UI and input:** skips `DrawTextW` on empty strings in the F10 panel, and lets an input mod's virtual pad claim the player slot when no physical controller is connected.
+
+### Picture
+- **Lower CPU overhead by default (Native):** **Far RT Reflections** (`LARP_RT_FAR_OBJECTS`) is now an opt-in switch in Settings → Graphics (off by default) instead of forcing moving objects into ray-traced reflections from 1 degree at every quality level.
+- **Steady Indirect Light is now off by default** (opt-in in Settings → Graphics; existing profiles are switched off once on upgrade and can be turned back on). When enabled, the updated `34fb51b8a0312e82` program keeps stable diffuse GI on glossy/translucent resets (including full `HOLD_COUNT`), rejects occluded foreground history, and releases stale shadow/light behind moving vehicles while keeping gather fills on the same plane.
+
+### Classic version
+- **Startup crash guards:** waits for uninitialized frame pools (`+0x31f50`), steps over the `+0x2279daa` stall breakpoint, and guards missing script-list entries (`+0x3de39f1`) while honoring `LARP_SCRIPT_GUARD=0` even when the parachute guard is active.
+
 ## v0.8.0 (2026-12-28) — Smoother native version, Marketplace, new picture options, sound settings and settings search
 
 ### Native version: smoother and faster

@@ -643,6 +643,8 @@ export default {
   "Force on and play": "강제로 켜고 플레이",
   "Steady Indirect Light": "간접광 안정화",
   "Keeps light reflected from walls and floors steady, so soft spots do not flash with DLSS or while the camera turns. Turn it off if light or shade trails behind vehicles (applies on next launch).": "벽과 바닥에서 반사되는 빛을 안정시켜 DLSS 사용 시나 카메라가 회전할 때 흐릿한 얼룩이 깜박이지 않게 합니다. 차량 뒤에 빛이나 그림자 잔상이 남으면 끄세요 (다음 실행 시 적용).",
+  "Far RT Reflections": "원거리 RT 반사",
+  "Includes cars and pedestrians in ray-traced reflections from farther away (reduces reflection pop-in on wet roads, uses more CPU; applies on next launch).": "더 멀리 있는 차량과 보행자도 레이 트레이싱 반사에 포함합니다(젖은 도로의 반사 팝인 감소, CPU 사용량 증가, 다음 실행 시 적용).",
   "Only with the native engine.": "네이티브 엔진에서만 작동합니다.",
   "Report a problem": "문제 신고",
   "Creating report…": "리포트 생성 중…",

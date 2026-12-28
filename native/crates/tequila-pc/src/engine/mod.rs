@@ -34,6 +34,7 @@ mod names;
 mod node_lock;
 mod node_wait;
 pub(crate) mod jobs;
+pub(crate) mod object_room;
 pub(crate) mod order;
 mod patch_pair;
 mod phone_exposure;
@@ -159,6 +160,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         // (It compares the places the next one changes.)
         joinwake::install(crate::title::BUILD, base);
         jobs::install(base)?;
+        object_room::install(base)?;
         draw_distance::install(base, hooks)?;
         view_watch::install(base);
         order::install(base, hooks)?;

@@ -41,6 +41,7 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
 
 use super::bindings::Bindings;
+use super::broken::Broken;
 use super::compiled::{self, Compiled, NAMELESS, Name};
 use super::desc::{Graphics, Input, Pipeline, Stage, TOPOLOGY_QUADS, TOPOLOGY_RECTANGLES};
 use super::finished::Finished;
@@ -559,6 +560,8 @@ struct Shared {
     compiled: Option<Compiled>,
     /// Set where pipelines are only finished for later ([`Pipelines::finishing`]).
     finished: OnceLock<Finished>,
+    /// What the driver's compiler crashes on: never given to it ([`Pipelines::without`]).
+    broken: OnceLock<Broken>,
     /// The most threads that make things ahead at a time, beside the game and while it stands still for them ([`Pipelines::hurry`]): a draw that waits
     /// finds another.
     most_ahead: [usize; 2],
@@ -698,6 +701,7 @@ impl Pipelines {
             pack,
             compiled,
             finished: OnceLock::new(),
+            broken: OnceLock::new(),
             most_ahead: most_ahead(threads, asked),
             options: Options::new(threads, asked),
             restore: Restore::default(),
@@ -753,6 +757,19 @@ impl Pipelines {
         if self.threads.is_empty() && let Some(drops) = &self.drops {
             drops.release(PsoDrop::Temporary(state));
         }
+    }
+
+    /// Those on this list are not made: they fail, and what draws with them is left out.
+    pub(super) fn without(self, broken: Option<Broken>) -> Self {
+        if let Some(broken) = broken {
+            let _ = self.shared.broken.set(broken);
+        }
+        self
+    }
+
+    /// The list of [`Self::without`].
+    pub(super) fn broken(&self) -> Option<&Broken> {
+        self.shared.broken.get()
     }
 
     /// The same, once they are in use. (Whoever draws does not look at it.)
@@ -831,17 +848,22 @@ impl Pipelines {
 impl Pipelines {
     /// Sees to it that what the driver makes of a pipeline is kept on disk, and holds it nowhere else. `Ok(false)`: it was there.
     pub(crate) fn keep(&self, of: &Pipeline, quad: bool) -> Result<bool, String> {
-        let s = &*self.shared;
-        let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
-        s.recipe(of, quad)?.1.keep(self, compiled)
+        self.keep_told(of, quad, &mut |_, _| {})
     }
 
-    /// What [`Self::keep`] has to do for a pipeline.
-    pub(super) fn missing(&self, of: &Pipeline, quad: bool) -> Result<Missing, String> {
+    /// [`Self::keep`]. `begins` hears the pipeline's name and programs right before the driver gets it, if it does.
+    pub(super) fn keep_told(&self, of: &Pipeline, quad: bool, begins: &mut dyn FnMut(Name, &dyn std::fmt::Display)) -> Result<bool, String> {
+        let s = &*self.shared;
+        let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
+        s.recipe(of, quad)?.1.keep(self, compiled, begins)
+    }
+
+    /// What [`Self::keep`] has to do for a pipeline, and the name it is kept under.
+    pub(super) fn missing(&self, of: &Pipeline, quad: bool) -> Result<(Missing, Name), String> {
         let s = &*self.shared;
         let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
         let recipe = s.recipe(of, quad)?.1;
-        recipe.with_code(&s.device, &s.pack, Some(compiled), |_, _, name, _| Ok(recipe.missing(name, compiled, s.finished.get())))
+        recipe.with_code(&s.device, &s.pack, Some(compiled), |_, _, name, _| Ok((recipe.missing(name, compiled, s.finished.get(), s.broken.get()), name)))
     }
 
     /// What the driver has to do for a pipeline whose programs are new to it, in milliseconds of a thread: by how long their code is. (From 1,500 of
@@ -1469,6 +1491,8 @@ pub(super) enum Missing {
     /// The first half is kept ([`Compiled`]), the other is not there for this program ([`Finished`]).
     Rest,
     Whole,
+    /// The driver's compiler crashes on it ([`Broken`]): nobody makes it.
+    Never,
 }
 
 /// The pack and device are fixed for a scan. No graphics states or driver
@@ -1571,7 +1595,7 @@ impl Scan {
         let (name, _) = Recipe::variant_of(base, rectangles, &pair.first, pair.pixel.as_deref(), pair.trims, Some(&pair));
         let alternate = pair.alternate.as_ref().map(|code| compiled::name(name, mark(code))).filter(|&key| layout.lasting && compiled.has(key));
         let name = alternate.unwrap_or(name);
-        let missing = Recipe::missing_for(layout.lasting, name, compiled, s.finished.get());
+        let missing = Recipe::missing_for(layout.lasting, name, compiled, s.finished.get(), s.broken.get());
         Ok((missing != Missing::Nothing).then(|| Prepared {
             pair, signature: layout.signature.clone(), rectangles, name, alternate: alternate.is_some(), missing,
         }))
@@ -1589,6 +1613,10 @@ impl Prepared {
     }
 
     pub(super) fn keep(&self, pipelines: &Pipelines, of: &Pipeline, quad: bool) -> Result<bool, String> {
+        self.keep_told(pipelines, of, quad, &mut |_, _| {})
+    }
+
+    pub(super) fn keep_told(&self, pipelines: &Pipelines, of: &Pipeline, quad: bool, begins: &mut dyn FnMut(Name, &dyn std::fmt::Display)) -> Result<bool, String> {
         let s = &*pipelines.shared;
         let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
         let pair = &self.pair;
@@ -1597,18 +1625,24 @@ impl Prepared {
             graphics: of.graphics.as_ref().map(|g| s.state_of(g, quad)),
             name: self.name, lasting: true, reserve_stream: s.options.stream,
         };
-        let make = |codes: Codes<'_>, name, missing| recipe.keep_selected(pipelines, compiled, codes, name, missing);
-        let alternate = |code: &Code, key, missing| {
-            make(Codes::Direct { first: code, pixel: None, trim: Some(false) }, key, missing)
+        let mut asked = None;
+        let mut make = |codes: Codes<'_>, name, missing| {
+            if matches!(missing, Missing::Nothing | Missing::Never) {
+                return Ok(false);
+            }
+            begins(*asked.get_or_insert(name), &pair.programs);
+            recipe.keep_selected(pipelines, compiled, codes, name, missing)
         };
         if self.alternate {
             let code = pair.alternate.as_ref().ok_or_else(|| format!("{}: missing selected alternate", pair.programs))?;
-            return alternate(code, self.name, self.missing).map_err(|why| format!("{}: alternate: {why}", pair.programs));
+            return make(Codes::Direct { first: code, pixel: None, trim: Some(false) }, self.name, self.missing)
+                .map_err(|why| format!("{}: alternate: {why}", pair.programs));
         }
         let made = make(Codes::Scanned(pair), self.name, self.missing);
         let other = pair.alternate.as_ref().map(|code| (compiled::name(self.name, mark(code)), code));
         recipe.retry(&s.device, self.name, other, made, |code, key| {
-            alternate(code, key, recipe.missing(key, compiled, s.finished.get()))
+            let missing = recipe.missing(key, compiled, s.finished.get(), s.broken.get());
+            make(Codes::Direct { first: code, pixel: None, trim: Some(false) }, key, missing)
         })
     }
 }
@@ -1833,8 +1867,15 @@ impl Recipe {
     /// The pipeline, and whether the driver had made it before and only had to be given that back.
     fn make(&self, shared: &Shared, hit: &mut Hit) -> Result<(ID3D12PipelineState, bool), String> {
         let device = &shared.device;
-        self.with_code(device, &shared.pack, shared.compiled.as_ref(), |first, pixel, name, trims| {
-            let Some(compiled) = shared.compiled.as_ref().filter(|_| self.lasting) else { return Ok((self.make_of(device, first, pixel, None)?, false)) };
+        let broken = shared.broken.get();
+        let mut left_out = None;
+        let made = self.with_code(device, &shared.pack, shared.compiled.as_ref(), |first, pixel, name, trims| {
+            // (That is no refusal: its alternate was not tried before play either, and what crashes here ends the game.)
+            if self.lasting && broken.is_some_and(|b| b.has(name)) {
+                left_out = Some(name);
+                return Ok(None);
+            }
+            let Some(compiled) = shared.compiled.as_ref().filter(|_| self.lasting) else { return Ok(Some((self.make_of(device, first, pixel, None)?, false))) };
             // Compiled::get drops its index lock before reading and validating. Borrow its Vec directly for the synchronous driver call.
             let timed = || shared.options.timing.then(Instant::now);
             let read = timed();
@@ -1854,42 +1895,52 @@ impl Recipe {
                     result
                 });
                 if let Ok(state) = state {
-                    return Ok((state, true));
+                    return Ok(Some((state, true)));
                 }
                 compiled.refused();
             }
-            self.compile(device, first, pixel, compiled, name).map(|state| (state, false))
-        })
+            self.compile(device, first, pixel, compiled, name).map(|state| Some((state, false)))
+        })?;
+        made.ok_or_else(|| format!("{}: this driver's compiler crashes on it, so it is left out ({:032x})", self.programs, left_out.unwrap_or_default()))
     }
 
     /// `finished`: none where nobody knows what Windows has; then what is kept is all there is.
-    fn missing(&self, name: Name, compiled: &Compiled, finished: Option<&Finished>) -> Missing {
-        Self::missing_for(self.lasting, name, compiled, finished)
+    fn missing(&self, name: Name, compiled: &Compiled, finished: Option<&Finished>, broken: Option<&Broken>) -> Missing {
+        Self::missing_for(self.lasting, name, compiled, finished, broken)
     }
 
-    fn missing_for(lasting: bool, name: Name, compiled: &Compiled, finished: Option<&Finished>) -> Missing {
+    fn missing_for(lasting: bool, name: Name, compiled: &Compiled, finished: Option<&Finished>, broken: Option<&Broken>) -> Missing {
         match (compiled.has(name), finished.is_none_or(|f| f.has(name))) {
             _ if !lasting => Missing::Nothing,
+            _ if broken.is_some_and(|b| b.has(name)) => Missing::Never,
             (true, true) => Missing::Nothing,
             (true, false) => Missing::Rest,
             (false, _) => Missing::Whole,
         }
     }
 
-    /// Has the driver do what is missing. `Ok(false)`: nothing was.
-    fn keep(&self, pipelines: &Pipelines, compiled: &Compiled) -> Result<bool, String> {
+    /// Has the driver do what is missing. `Ok(false)`: nothing was, or it never will be made.
+    fn keep(&self, pipelines: &Pipelines, compiled: &Compiled, begins: &mut dyn FnMut(Name, &dyn std::fmt::Display)) -> Result<bool, String> {
         let s = &pipelines.shared;
+        // (Its alternate goes by the same name here: whichever of the two is crashed on, both are left out.)
+        let mut asked = None;
         self.with_code(&s.device, &s.pack, Some(compiled), |first, pixel, name, _| {
-            let missing = self.missing(name, compiled, s.finished.get());
+            let missing = self.missing(name, compiled, s.finished.get(), s.broken.get());
+            if matches!(missing, Missing::Nothing | Missing::Never) {
+                return Ok(false);
+            }
+            begins(*asked.get_or_insert(name), &self.programs);
             self.keep_selected(pipelines, compiled, Codes::Direct { first, pixel, trim: None }, name, missing)
         })
     }
 
     fn keep_selected(&self, pipelines: &Pipelines, compiled: &Compiled, codes: Codes<'_>, name: Name, missing: Missing) -> Result<bool, String> {
-        if missing == Missing::Nothing {
+        if matches!(missing, Missing::Nothing | Missing::Never) {
             return Ok(false);
         }
         let make = |before: Option<&[u8]>| {
+            #[cfg(test)]
+            super::broken::tests::crash_on_purpose(&self.programs);
             // SAFETY: described keeps the selected programs and the blob live through the call.
             self.described(codes, before, |desc| unsafe { super::guard::pipeline(pipelines.device(), desc, &self.programs) })
         };
@@ -1945,6 +1996,8 @@ impl Recipe {
 
     /// The pipeline state with these two codes for the programs, and what the driver made of it before, if that is known.
     fn make_of(&self, device: &ID3D12Device2, first: &[u8], pixel: Option<&[u8]>, before: Option<&[u8]>) -> Result<ID3D12PipelineState, String> {
+        #[cfg(test)]
+        super::broken::tests::crash_on_purpose(&self.programs);
         // SAFETY: a description that is whole while this is asked.
         self.described(Codes::Direct { first, pixel, trim: None }, before, |desc| unsafe { super::guard::pipeline(device, desc, &self.programs) })
     }
@@ -3312,7 +3365,7 @@ pub(crate) mod tests {
                 previous = Some(job.pair.clone());
                 names.push(job.name);
                 assert!(job.keep(&pipelines, &p, false).unwrap());
-                assert_eq!(pipelines.missing(&p, false).unwrap(), Missing::Nothing);
+                assert_eq!(pipelines.missing(&p, false).unwrap().0, Missing::Nothing);
             }
             assert_eq!(scan.pairs.read().unwrap().len(), 1);
             let quad = scan.check(&pipelines, &of(1), true).unwrap().unwrap();
@@ -3418,14 +3471,14 @@ pub(crate) mod tests {
         }
         {
             let pipelines = open(0);
-            assert_eq!(pipelines.missing(&of, false).unwrap(), Missing::Nothing);
+            assert_eq!(pipelines.missing(&of, false).unwrap().0, Missing::Nothing);
             assert!(!pipelines.keep(&of, false).unwrap());
         }
         std::fs::remove_dir_all(&at).unwrap();
         {
             let pipelines = open(0);
             assert!(pipelines.keep(&of, false).unwrap());
-            assert_eq!(pipelines.missing(&of, false).unwrap(), Missing::Nothing);
+            assert_eq!(pipelines.missing(&of, false).unwrap().0, Missing::Nothing);
         }
         std::fs::remove_dir_all(&at).unwrap();
         {
@@ -3434,7 +3487,7 @@ pub(crate) mod tests {
             let job = scan.check(&pipelines, &of, false).unwrap().unwrap();
             assert!(job.keep(&pipelines, &of, false).unwrap());
             assert!(scan.check(&pipelines, &of, false).unwrap().is_none());
-            assert_eq!(pipelines.missing(&of, false).unwrap(), Missing::Nothing);
+            assert_eq!(pipelines.missing(&of, false).unwrap().0, Missing::Nothing);
         }
         std::fs::remove_dir_all(&at).unwrap();
     }

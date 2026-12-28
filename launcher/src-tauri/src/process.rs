@@ -531,6 +531,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_ASYNC_COMPUTE",
     "LARP_WEATHER_FIX",
     "LARP_STEADY_INDIRECT_LIGHT",
+    "LARP_RT_FAR_OBJECTS",
     "LARP_SHADOW_FIX",
     "LARP_DS_TRIGGERS",
     "LARP_DS_HAPTICS",
@@ -911,7 +912,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     child.env("LARP_WEATHER_FIX", if launch.weather_fix { "1" } else { "0" });
     // For the native version alone: the classic one would take a variable it does not know for another set of pipelines.
     if native::chosen(config) {
-        child.env("LARP_STEADY_INDIRECT_LIGHT", if launch.steady_light { "1" } else { "0" });
+        child
+            .env("LARP_STEADY_INDIRECT_LIGHT", if launch.steady_light { "1" } else { "0" })
+            .env("LARP_RT_FAR_OBJECTS", if launch.rt_far_objects { "1" } else { "0" });
     }
     // DualSense: left unset when on, so they turn on only while a PlayStation
     // pad is connected (`1` would force the PS5 rumble curve on Xbox pads too).
@@ -2611,20 +2614,28 @@ mod tests {
             },
             ..Default::default()
         };
-        let told = |config: &Config| {
+        let told = |config: &Config, key: &str| {
             let child = prepare_command(config, &root, Kind::Play).unwrap();
-            let light = std::ffi::OsStr::new("LARP_STEADY_INDIRECT_LIGHT");
-            child.get_envs().find(|(key, _)| *key == light).and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+            let name = std::ffi::OsStr::new(key);
+            child.get_envs().find(|(k, _)| *k == name).and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
         };
 
         config.launch.engine = "classic".into();
-        assert_eq!(told(&config), None);
+        assert_eq!(told(&config, "LARP_STEADY_INDIRECT_LIGHT"), None);
+        assert_eq!(told(&config, "LARP_RT_FAR_OBJECTS"), None);
         config.launch.engine = "native".into();
+        assert_eq!(told(&config, "LARP_STEADY_INDIRECT_LIGHT").as_deref(), Some("0"));
+        assert_eq!(told(&config, "LARP_RT_FAR_OBJECTS").as_deref(), Some("0"));
         config.launch.steady_light = true;
-        assert_eq!(told(&config).as_deref(), Some("1"));
+        config.launch.rt_far_objects = true;
+        assert_eq!(told(&config, "LARP_STEADY_INDIRECT_LIGHT").as_deref(), Some("1"));
+        assert_eq!(told(&config, "LARP_RT_FAR_OBJECTS").as_deref(), Some("1"));
         config.launch.steady_light = false;
-        assert_eq!(told(&config).as_deref(), Some("0"));
+        config.launch.rt_far_objects = false;
+        assert_eq!(told(&config, "LARP_STEADY_INDIRECT_LIGHT").as_deref(), Some("0"));
+        assert_eq!(told(&config, "LARP_RT_FAR_OBJECTS").as_deref(), Some("0"));
         assert!(is_managed_larp_env("LARP_STEADY_INDIRECT_LIGHT"));
+        assert!(is_managed_larp_env("LARP_RT_FAR_OBJECTS"));
     }
 
     #[test]

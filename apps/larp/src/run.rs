@@ -398,10 +398,15 @@ pub fn run(
     // A script that asks a field of no object goes on instead of ending the title.
     if std::env::var("LARP_SCRIPT_GUARD").is_ok_and(|v| v.trim() == "0") {
         tracing::info!("script guard: off (LARP_SCRIPT_GUARD=0)");
-    } else if larp_loader::enable_script_guard(&hash, image.base()) {
-        tracing::info!("script guard: a field of no object reads as zero (LARP_SCRIPT_GUARD=0 turns it off)");
     } else {
-        tracing::info!("script guard: not for this build of the title");
+        if larp_loader::enable_script_guard(&hash, image.base()) {
+            tracing::info!("script guard: a field of no object reads as zero (LARP_SCRIPT_GUARD=0 turns it off)");
+        } else {
+            tracing::info!("script guard: not for this build of the title");
+        }
+        if larp_loader::enable_script_list_guard(&hash, image.base()) {
+            tracing::info!("script missing-list guard on");
+        }
     }
     larp_hle::modules::kernel::save_pipelines_on_console_close();
     // Every thread's stack when the title stops for good (the stall observer).

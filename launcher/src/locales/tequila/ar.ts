@@ -643,6 +643,8 @@ export default {
   "Force on and play": "فرض التشغيل واللعب",
   "Steady Indirect Light": "إضاءة غير مباشرة ثابتة",
   "Keeps light reflected from walls and floors steady, so soft spots do not flash with DLSS or while the camera turns. Turn it off if light or shade trails behind vehicles (applies on next launch).": "يحافظ على ثبات الضوء المنعكس عن الجدران والأرضيات، فلا تومض البقع الخافتة مع DLSS أو أثناء دوران الكاميرا. أوقفه إذا ترك الضوء أو الظل أثرًا خلف المركبات (يُطبَّق عند التشغيل التالي).",
+  "Far RT Reflections": "انعكاسات تتبع الأشعة البعيدة",
+  "Includes cars and pedestrians in ray-traced reflections from farther away (reduces reflection pop-in on wet roads, uses more CPU; applies on next launch).": "يُدرج السيارات والمشاة في انعكاسات تتبع الأشعة من مسافة أبعد (يقلل ظهور الانعكاسات فجأة على الطرق المبللة، ويستهلك معالجًا أكثر؛ يُطبَّق عند التشغيل التالي).",
   "Only with the native engine.": "فقط مع المحرك الأصلي.",
   "Report a problem": "الإبلاغ عن مشكلة",
   "Creating report…": "جارٍ إنشاء التقرير…",

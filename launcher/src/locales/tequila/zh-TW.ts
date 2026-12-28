@@ -643,6 +643,8 @@ export default {
   "Force on and play": "強制開啟並開始遊戲",
   "Steady Indirect Light": "穩定間接光照",
   "Keeps light reflected from walls and floors steady, so soft spots do not flash with DLSS or while the camera turns. Turn it off if light or shade trails behind vehicles (applies on next launch).": "使牆面和地面反射的光保持穩定，避免使用 DLSS 或轉動鏡頭時柔和光斑閃爍。如果車輛後方出現光影拖尾，請關閉此項（下次啟動時生效）。",
+  "Far RT Reflections": "遠距離光追反射",
+  "Includes cars and pedestrians in ray-traced reflections from farther away (reduces reflection pop-in on wet roads, uses more CPU; applies on next launch).": "從更遠距離將車輛與行人納入光追反射（減少濕地反射突然出現，但會增加 CPU 佔用；下次啟動時生效）。",
   "Only with the native engine.": "僅適用於原生引擎。",
   "Report a problem": "回報問題",
   "Creating report…": "正在建立報告…",

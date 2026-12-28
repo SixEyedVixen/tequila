@@ -551,6 +551,47 @@ impl Record {
     }
 }
 
+/// Keep adjacent releases from one frame together. A slot can return in a different turn, so keep every pair in release order.
+#[derive(Default)]
+struct Leaving {
+    batches: VecDeque<(u64, Vec<(u32, u32)>)>,
+}
+
+impl Leaving {
+    const BATCH: usize = 4096;
+
+    fn add(&mut self, frame: u64, slots: impl ExactSizeIterator<Item = (u32, u32)>) {
+        if slots.len() == 0 {
+            return;
+        }
+        if let Some((last, batch)) = self.batches.back_mut()
+            && *last == frame
+            && batch.len() + slots.len() <= Self::BATCH
+        {
+            batch.extend(slots);
+        } else {
+            self.batches.push_back((frame, slots.collect()));
+        }
+    }
+
+    fn front_frame(&self) -> u64 {
+        self.batches.front().map_or(u64::MAX, |l| l.0)
+    }
+
+    fn due(&mut self, now: u64) -> Option<impl Iterator<Item = Vec<(u32, u32)>> + use<>> {
+        let mut ready = std::iter::from_fn(|| {
+            let (since, _) = self.batches.front()?;
+            if since + FRAMES > now {
+                return None;
+            }
+            self.batches.pop_front().map(|(_, slots)| slots)
+        });
+        let first = ready.next()?;
+        let others: Vec<_> = ready.collect();
+        Some(std::iter::once(first).chain(others))
+    }
+}
+
 struct Books {
     /// By a handle's number: which generation of it is the one there is, and that.
     all: Vec<(u16, Option<Box<Record>>)>,
@@ -559,7 +600,7 @@ struct Books {
     plain: BTreeMap<(u64, Key), u64>,
     store: Store,
     /// Slots of handles that were given up, and in which frame.
-    leaving: VecDeque<(u64, Vec<(u32, u32)>)>,
+    leaving: Leaving,
     /// The frame of the first of them (`u64::MAX`: there are none), for frames that begin to see without the lock.
     first_left: Arc<AtomicU64>,
 }
@@ -609,14 +650,14 @@ impl Books {
             self.store.leave(name, tex);
         }
         if !r.slots.is_empty() {
-            self.leaving.push_back((frame, r.slots.iter().map(|(&slot, &(turn, _))| (slot, turn)).collect()));
+            self.leaving.add(frame, r.slots.iter().map(|(&slot, &(turn, _))| (slot, turn)));
             self.left();
         }
         Some(r)
     }
 
     fn left(&self) {
-        self.first_left.store(self.leaving.front().map_or(u64::MAX, |l| l.0), Relaxed);
+        self.first_left.store(self.leaving.front_frame(), Relaxed);
     }
 }
 
@@ -779,7 +820,7 @@ impl Files {
         let first_left = Arc::new(AtomicU64::new(u64::MAX));
         Ok(Arc::new(Files {
             card: Card::new(device)?,
-            books: Mutex::new(Books { all: Vec::new(), free: VecDeque::new(), plain: BTreeMap::new(), store: Store::default(), leaving: VecDeque::new(), first_left: first_left.clone() }),
+            books: Mutex::new(Books { all: Vec::new(), free: VecDeque::new(), plain: BTreeMap::new(), store: Store::default(), leaving: Leaving::default(), first_left: first_left.clone() }),
             buffers: RwLock::default(),
             reading: AtomicUsize::new(0),
             blocks: Arc::default(),
@@ -1291,6 +1332,7 @@ impl Files {
     /// Sends textures to the card and shows them when they are there, until the process ends.
     pub(crate) fn work(&self) {
         crate::engine::placement::waited_for();
+        super::strayed::begin(self.card.luid());
         let mut worker = Worker::default();
         if limit::trims().burst {
             self.trim();
@@ -1377,6 +1419,9 @@ impl Files {
     fn trim(&self) {
         let (budget, pressure) = self.card.budget();
         pressure.publish();
+        if let Some((room, used)) = budget {
+            self.card.fetch_back(super::strayed::bytes(), used, room);
+        }
         let (all, spare, beside) = self.card.usage();
         let mut retired = Vec::new();
         let mut books = self.books();
@@ -1508,16 +1553,16 @@ impl Files {
         if files_opt2() && now < self.first_left.load(Relaxed).saturating_add(FRAMES) {
             return;
         }
-        let mut gone = Vec::new();
-        {
+        let gone = {
             let mut books = self.books();
-            while books.leaving.front().is_some_and(|(since, _)| since + FRAMES <= now) {
-                gone.extend(books.leaving.pop_front().expect("just seen").1);
-            }
+            let due = books.leaving.due(now);
             books.left();
-        }
-        if let Some(who) = self.tell.get().and_then(Weak::upgrade) {
-            gone.into_iter().for_each(|(slot, turn)| who.left(slot, turn));
+            due
+        };
+        if let Some(gone) = gone
+            && let Some(who) = self.tell.get().and_then(Weak::upgrade)
+        {
+            gone.flatten().for_each(|(slot, turn)| who.left(slot, turn));
         }
     }
 

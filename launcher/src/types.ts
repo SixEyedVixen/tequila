@@ -62,6 +62,7 @@ export interface LaunchOptions {
   asyncCompute: boolean
   weatherFix: boolean
   steadyLight: boolean
+  rtFarObjects: boolean
   sharpShadows: boolean
   dsTriggers: boolean
   dsTriggerStrength: string

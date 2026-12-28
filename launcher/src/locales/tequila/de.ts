@@ -643,6 +643,8 @@ export default {
   "Force on and play": "Erzwingen und spielen",
   "Steady Indirect Light": "Ruhiges indirektes Licht",
   "Keeps light reflected from walls and floors steady, so soft spots do not flash with DLSS or while the camera turns. Turn it off if light or shade trails behind vehicles (applies on next launch).": "Hält Licht ruhig, das von Wänden und Böden zurückgeworfen wird, damit weiche Flecken mit DLSS oder beim Drehen der Kamera nicht aufblitzen. Ausschalten, wenn Licht oder Schatten hinter Fahrzeugen nachzieht (gilt ab dem nächsten Start).",
+  "Far RT Reflections": "Weite RT-Reflexionen",
+  "Includes cars and pedestrians in ray-traced reflections from farther away (reduces reflection pop-in on wet roads, uses more CPU; applies on next launch).": "Nimmt Autos und Fußgänger schon aus größerer Entfernung in Raytracing-Reflexionen auf (weniger plötzliches Aufploppen auf nassen Straßen, höhere CPU-Last; gilt ab dem nächsten Start).",
   "Only with the native engine.": "Nur mit der nativen Engine.",
   "Report a problem": "Problem melden",
   "Creating report…": "Bericht wird erstellt…",
