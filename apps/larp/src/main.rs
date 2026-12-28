@@ -6,6 +6,7 @@
 mod agility;
 mod census;
 mod copyback;
+mod csm_tuning;
 mod first_person_fov;
 mod hair;
 mod heap_events;
@@ -537,6 +538,7 @@ fn main() -> Result<()> {
             use translate::PrepareMode;
             // Include the faulting module in the launcher's current-run diagnostics.
             larp_loader::report_unhandled_crashes();
+            native::own_runtime();
             if native
                 || (!pipelines
                     && prepare_mode.is_none()
@@ -559,6 +561,7 @@ fn main() -> Result<()> {
             title_args,
         } => {
             let deferred_mods = if execute {
+                native::own_runtime();
                 let run = native::Run {
                     game: &exe,
                     series_s: matches!(console, Console::SeriesS),

@@ -51,6 +51,7 @@ pub mod joined;
 pub mod pack;
 pub mod pipelines;
 pub mod plan;
+pub mod pt;
 pub(crate) mod pool;
 pub mod rootsig;
 pub(crate) mod rr;
@@ -102,6 +103,7 @@ pub(crate) mod sharpen;
 mod sheet;
 mod shelf;
 pub(crate) mod places;
+mod preload;
 mod prepare;
 pub(crate) mod refresh;
 pub(crate) mod programs;
@@ -121,6 +123,7 @@ mod sampler_places;
 pub(crate) mod samplers;
 mod sizes;
 pub(crate) mod slow;
+pub(crate) mod smooth;
 pub(crate) mod space;
 mod sides;
 mod start;
@@ -136,6 +139,7 @@ mod tickhold;
 mod xefg;
 mod xess;
 mod tokens;
+mod trail;
 mod trial;
 mod turns;
 mod unlock;
@@ -150,6 +154,8 @@ pub(crate) mod testgpu;
 mod barriers_cost;
 #[cfg(test)]
 mod indirect_cost;
+#[cfg(test)]
+mod space_cost;
 
 pub(crate) use files::Landing;
 pub use prepare::{compile_everything, only_compiles};
@@ -229,6 +235,11 @@ pub(crate) fn card_memory() -> u64 {
     card::get().map_or(0, |card| card.memory)
 }
 
+/// Whether rays find anything in this run: what the player chose and the card can do, settled when it is asked first.
+pub(crate) fn finds_with_rays() -> bool {
+    light::rays()
+}
+
 pub(crate) fn is_nvidia() -> bool {
     card::get().is_some_and(|card| card.vendor == driver_profile::NVIDIA)
 }
@@ -251,6 +262,10 @@ pub(crate) fn card_memory_used() -> Option<[u64; 2]> {
 /// Whether the card's memory is short, or some of it was refused lately.
 pub(crate) fn card_memory_short() -> bool {
     card::short()
+}
+
+pub(crate) fn card_memory_pressure() -> (bool, bool) {
+    match limit::pressure() { limit::Pressure::Normal => (false, false), limit::Pressure::Small => (true, false), limit::Pressure::Tight => (false, true) }
 }
 
 /// The card's name.

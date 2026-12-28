@@ -983,6 +983,20 @@ impl Default for WatchdogState {
     }
 }
 
+impl WatchdogState {
+    /// Notes the game clock's second of the day; true while it has moved within
+    /// `CLOCK_RUNNING_WINDOW`. Only its movement tells: the title's byte at 0x7F0_28B3 is
+    /// `bCheatHasBeenActivated`, which stays set for the session, and not a paused clock (#108).
+    fn see_clock(&mut self, sec_key: i32, now: Instant) -> bool {
+        if sec_key != self.last_clock_sec_key {
+            self.last_clock_sec_key = sec_key;
+            self.last_clock_adv_at = Some(now);
+        }
+        self.last_clock_adv_at
+            .is_some_and(|t0| now.saturating_duration_since(t0) < CLOCK_RUNNING_WINDOW)
+    }
+}
+
 static WATCHDOG: OnceLock<Mutex<WatchdogState>> = OnceLock::new();
 
 fn watchdog() -> &'static Mutex<WatchdogState> {
@@ -2039,7 +2053,6 @@ extern "system" fn hook_update_dynamic() {
         let now = Instant::now();
         let on_mission = get::<u8>(t.g(g.on_mission_flag));
         let active_presets = get_active_preset_count(t);
-        let clock_paused = get::<u8>(t.g(g.clock_paused_flag));
         let force_type = get::<i32>(t.g(g.force_type_idx));
         let over_type = get::<i32>(t.g(g.over_type_idx));
         let pers_after = get::<u8>(t.g(g.persist_after_over));
@@ -2240,15 +2253,7 @@ extern "system" fn hook_update_dynamic() {
                 .unwrap_or(0.0);
             wd.last_tick_at = Some(now);
 
-            let sec_key = clk.hour * 3600 + clk.minute * 60 + clk.second;
-            if sec_key != wd.last_clock_sec_key {
-                wd.last_clock_sec_key = sec_key;
-                wd.last_clock_adv_at = Some(now);
-            }
-            let clock_running = clock_paused == 0
-                && wd
-                    .last_clock_adv_at
-                    .is_some_and(|t0| now.saturating_duration_since(t0) < CLOCK_RUNNING_WINDOW);
+            let clock_running = wd.see_clock(clk.hour * 3600 + clk.minute * 60 + clk.second, now);
 
             if (wd.prev_on_mission != 0 && on_mission == 0)
                 || (wd.prev_active_presets > 0 && active_presets == 0)
@@ -2654,7 +2659,10 @@ pub fn install(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{AT, AtomicUsize, Chooser, Ordering, SEASON_BAG, SeasonPlan, install_all_atomic, is_jump, parse_enabled, parse_season_mode};
+    use super::{
+        AT, AtomicUsize, CLOCK_RUNNING_WINDOW, Chooser, Duration, Instant, Ordering, SEASON_BAG, SeasonPlan, WatchdogState, install_all_atomic,
+        is_jump, parse_enabled, parse_season_mode,
+    };
 
     #[test]
     fn fades_are_not_jumps() {
@@ -3141,5 +3149,17 @@ mod tests {
         for orig in &origs {
             assert_eq!(orig.load(Ordering::Acquire), 0, "all trampoline pointers must be cleared on rollback");
         }
+    }
+
+    #[test]
+    fn a_clock_that_stands_still_is_paused_until_it_moves() {
+        let start = Instant::now();
+        let mut wd = WatchdogState::default();
+        assert!(wd.see_clock(100, start));
+        assert!(wd.see_clock(100, start + CLOCK_RUNNING_WINDOW - Duration::from_millis(1)));
+        for sec in 0..600 {
+            assert!(!wd.see_clock(100, start + CLOCK_RUNNING_WINDOW + Duration::from_secs(sec)));
+        }
+        assert!(wd.see_clock(101, start + CLOCK_RUNNING_WINDOW + Duration::from_secs(600)));
     }
 }

@@ -6,7 +6,7 @@
 use crate::settings::when_of;
 use std::time::{Duration, Instant};
 
-use larp_game::settings::{SETTINGS, Setting, TEQUILAS, Target, When};
+use larp_game::settings::{Ours, SETTINGS, Setting, TEQUILAS, Target, When};
 use tequila_input::mnk;
 use tequila_overlay::overlay::{self, Band, MenuHit, Panel, Row, Span, Tone, advisor};
 
@@ -79,6 +79,8 @@ pub(super) struct Menu {
     /// The weather line as last shown: it goes on while the page is open.
     world_seen: String,
     raw_seen: &'static str,
+    rr_paused: bool,
+    exit_pending: bool,
 }
 
 /// Where Tequila has an option in its menu; new ones stand on the first page.
@@ -86,7 +88,7 @@ fn page_of(def: &Setting) -> usize {
     use larp_game::settings::Page;
     match def.key {
         "pad_first_person" => return HDR_FX_PAGE,
-        "rr_preset" => return PICTURE_PAGE,
+        "rr_preset" | "path_tracing" | "standalone_rtao" => return PICTURE_PAGE,
         "exposure" | "hdr_brightness_multiplier" | "hdr_peak_nits" => return HDR_FX_PAGE,
         _ => {}
     }
@@ -99,7 +101,7 @@ fn page_of(def: &Setting) -> usize {
         (
             _,
             "hdr" | "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white" | "gamma" | "first_person" | "first_person_fov"
-            | "depth_of_field" | "vignette" | "aim_vignette" | "dark_edges" | "heat_haze" | "motion_blur" | "motion_blur_limit" | "motion_blur_scale"
+            | "depth_of_field" | "vignette" | "aim_vignette" | "dark_edges" | "heat_haze" | "yellow_filter" | "motion_blur" | "motion_blur_limit" | "motion_blur_scale"
             | "scaling_mode" | "taa" | "sync_interval" | "panel_scale" | "perf_alerts",
         ) => HDR_FX_PAGE,
         _ => PICTURE_PAGE,
@@ -109,7 +111,7 @@ fn page_of(def: &Setting) -> usize {
 /// The options on a page. (Those that Tequila has in its menu only, for as long as the game runs, stand beside their kin here too.)
 fn on_page(page: usize) -> Vec<Shown> {
     let mut all: Vec<_> = settings::shown().into_iter().filter(|o| !o.def.at_launch() && page_of(o.def) == page).collect();
-    for (key, after) in [("pad_first_person", "first_person"), ("rr_preset", "beer_rr"), ("exposure", "hdr_paper_white"), ("hdr_brightness_multiplier", "exposure"), ("hdr_peak_nits", "hdr_brightness_multiplier")] {
+    for (key, after) in [("pad_first_person", "first_person"), ("rr_preset", "beer_rr"), ("path_tracing", "rr_preset"), ("standalone_rtao", "path_tracing"), ("exposure", "hdr_paper_white"), ("hdr_brightness_multiplier", "exposure"), ("hdr_peak_nits", "hdr_brightness_multiplier")] {
         let at = |key: &str| all.iter().position(|o| o.def.key == key);
         if let (Some(from), Some(_)) = (at(key), at(after)) {
             let one = all.remove(from);
@@ -135,8 +137,18 @@ fn label(def: &Setting) -> &'static str {
     }
 }
 
+fn default_is_off(def: &Setting) -> bool {
+    def.key == "pad_first_person" || matches!(def.target, Target::SharperTextures | Target::PathTracing | Target::StandaloneRtao)
+}
+
 fn text(o: &Shown, pick: Pick) -> String {
     let target = o.def.target;
+    if target == Target::PathTracing {
+        return ["Off", "Lite", "Full"][pick.unwrap_or(0)].into();
+    }
+    if target == Target::StandaloneRtao {
+        return if pick == Some(1) { "On" } else { "Off" }.into();
+    }
     if o.def.key == "pad_first_person" {
         return match pick {
             Some(1) => "Square/X + D-Pad Down",
@@ -147,10 +159,11 @@ fn text(o: &Shown, pick: Pick) -> String {
     }
     match pick {
         None if o.def.key == "aim_vignette" => "Follow dark edges".into(),
-        None if matches!(target, Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NrPasses | Target::SharperTextures) => o.usual.clone(),
+        None if matches!(target, Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NrPasses | Target::SharperTextures | Target::Ours(Ours::AudioVolume | Ours::AudioDevice)) => o.usual.clone(),
         None if target == Target::FirstPersonFov => "Game default".into(),
         Some(i) if target == Target::FirstPersonFov => format!("{} deg", o.def.choices[i].text),
         Some(i) if target == Target::Upscaler && o.def.choices[i].text == "off" => "Game Default (TAAU)".into(),
+        Some(i) if target == Target::Hdr => ["Off", "HDR10", "RenoDX HDR"][i].into(),
         Some(i) => o.def.choices[i].text.into(),
         None if o.usual.is_empty() => "title".into(),
         None if target.in_block() => format!("title ({})", o.usual),
@@ -159,7 +172,7 @@ fn text(o: &Shown, pick: Pick) -> String {
 }
 
 fn has_track(def: &Setting) -> bool {
-    matches!(def.target, Target::FirstPersonFov | Target::Warmth | Target::Darkening | Target::NrColorTone)
+    matches!(def.target, Target::FirstPersonFov | Target::Warmth | Target::Darkening | Target::NrColorTone | Target::Ours(Ours::AudioVolume))
 }
 
 /// Slider positions use edit indices. FOV includes the game default on its track.
@@ -174,7 +187,7 @@ fn track_range(def: &Setting) -> (usize, usize) {
 }
 
 fn track_index(o: &Shown, edit: usize) -> usize {
-    if edit == 0 && matches!(o.def.target, Target::Warmth | Target::NrColorTone | Target::NrPasses) {
+    if edit == 0 && matches!(o.def.target, Target::Warmth | Target::NrColorTone | Target::NrPasses | Target::Ours(Ours::AudioVolume)) {
         return index(o.def.choices.iter().position(|c| c.text == o.usual));
     }
     edit
@@ -207,6 +220,7 @@ enum MaxRt {
     Off,
     Active,
     Ready,
+    Paused,
     Inactive,
 }
 
@@ -223,8 +237,9 @@ impl MaxRt {
             Self::Active
         } else if state.starts_with("Ready,") {
             Self::Ready
+        } else if state == render::raw::LOW_VRAM {
+            Self::Paused
         } else {
-            // raw::status reports both startup refusals and temporary pauses.
             Self::Inactive
         }
     }
@@ -235,6 +250,7 @@ impl MaxRt {
             Self::Off => ("off", Tone::Dim),
             Self::Active => ("active", Tone::Now),
             Self::Ready => ("ready", Tone::Now),
+            Self::Paused => ("paused", Tone::Later),
             Self::Inactive => ("inactive", Tone::Later),
         }
     }
@@ -245,6 +261,7 @@ impl MaxRt {
             Self::Off => "Max Ray Tracing is off.",
             Self::Active => "Max Ray Tracing is active in this session.",
             Self::Ready => "Max Ray Tracing is ready when the scene uses it.",
+            Self::Paused => "Max Ray Tracing resumes automatically when Ray Reconstruction has enough VRAM.",
             Self::Inactive => "Your preference is saved. Max Ray Tracing needs DLSS and Ray Reconstruction.",
         }
     }
@@ -261,7 +278,7 @@ fn status(o: &Shown) -> String {
         Target::Upscaler => upscaler(o),
         Target::FrameGeneration | Target::FrameGenerator => render::generate::status(),
         Target::FrameWarp | Target::FrameWarpReach => render::warp::status(),
-        Target::NeuralRendering | Target::NeuralRenderingScale | Target::NrPasses | Target::NrColorTone => render::neural::status(),
+        Target::NeuralRendering | Target::NeuralRenderingScale | Target::NrLevel(_) | Target::NrPasses | Target::NrColorTone => render::neural::status(),
         Target::PerfAlerts => advisor::status(),
         of if settings::weather::is(of) && !settings::weather::hooked() => "Off until Dynamic Weather Fix is enabled in Launcher.".into(),
         _ => String::new(),
@@ -343,7 +360,14 @@ impl Menu {
     /// The options of the page that is open, by their keys.
     #[cfg(test)]
     pub(super) fn rows(&self) -> Vec<&'static str> {
-        if self.page == CONTROLS_PAGE { vec![""; controls::all().len()] } else { on_page(self.page).iter().map(|o| o.def.key).collect() }
+        if self.page == CONTROLS_PAGE {
+            return vec![""; controls::all().len()];
+        }
+        let mut rows: Vec<_> = on_page(self.page).iter().map(|o| o.def.key).collect();
+        if self.page == NATIVE_PAGE {
+            rows.push("exit_game");
+        }
+        rows
     }
 
     /// A poll of the input: `held` are the actions, `keys` the keys that are down. Whether the menu has the input, not the game.
@@ -395,7 +419,7 @@ impl Menu {
                 self.show();
             }
         } else if self.limiter_seen != advisor::generation()
-            || (self.page == PICTURE_PAGE && render::raw::armed() && self.raw_seen != render::raw::status())
+            || (self.page == PICTURE_PAGE && (self.rr_paused != render::raw::rr_paused() || render::raw::armed() && self.raw_seen != render::raw::status()))
             || (self.page == WEATHER_PAGE && self.world_seen != settings::weather::world_line())
         {
             self.show();
@@ -405,6 +429,7 @@ impl Menu {
 
     pub(super) fn close(&mut self, by: u32) {
         self.put_back();
+        self.exit_pending = false;
         mnk::set_capturing_rebind(false);
         self.swallow = Some((self.held & by, Instant::now() + SWALLOW_MAX));
         (self.open, self.edit, self.rebind, self.repeat, self.note, self.dragging) = (false, None, None, None, None, false);
@@ -454,9 +479,17 @@ impl Menu {
         }
         let list = on_page(self.page);
         self.note = None;
-        let at = self.cursor[self.page].min(list.len().saturating_sub(1));
+        let all = list.len() + usize::from(self.page == NATIVE_PAGE);
+        let at = self.cursor[self.page].min(all.saturating_sub(1));
+        if self.edit.is_none() && self.moves(act, all) {
+            self.exit_pending = false;
+            return;
+        }
+        if self.page == NATIVE_PAGE && at == list.len() {
+            return self.exit_action(act, crate::system::end);
+        }
         let Some(o) = list.get(at) else {
-            if !self.moves(act, 0) && act & BACK != 0 {
+            if act & BACK != 0 {
                 self.close(BACK);
             }
             return;
@@ -464,15 +497,29 @@ impl Menu {
         if let Some(e) = self.edit {
             return self.adjust(o, e, act);
         }
-        if self.moves(act, list.len()) {
-        } else if act & CONFIRM != 0 {
+        if act & CONFIRM != 0 {
             match &o.fixed {
                 Some((_, by)) => self.note = Some(format!("Fixed by {by} in the environment: not changed here.")),
-                None if o.def.key == "pad_first_person" || o.def.target == Target::SharperTextures => self.edit = Some(index(o.pick).max(1)),
+                None if default_is_off(o.def) => self.edit = Some(index(o.pick).max(1)),
                 None => self.edit = Some(index(o.pick)),
             }
         } else if act & BACK != 0 {
             self.close(BACK);
+        }
+    }
+
+    pub(super) fn exit_action(&mut self, act: u32, end: impl FnOnce(&str)) {
+        if act & BACK != 0 {
+            if !std::mem::take(&mut self.exit_pending) {
+                self.close(BACK);
+            }
+        } else if act & CONFIRM != 0 {
+            if self.exit_pending {
+                self.close(CONFIRM);
+                end("the player chose Exit Game in F10");
+            } else {
+                self.exit_pending = true;
+            }
         }
     }
 
@@ -489,7 +536,7 @@ impl Menu {
                 _ if act & (RIGHT | UP) != 0 => self.look_at(o, (at + 1).clamp(first, last)),
                 _ => {}
             }
-        } else if (o.def.key == "pad_first_person" || o.def.target == Target::SharperTextures) && act & DIRECTIONS != 0 {
+        } else if default_is_off(o.def) && act & DIRECTIONS != 0 {
             // The default is Off. Show it just once.
             let count = o.def.choices.len();
             let step = if act & (UP | LEFT) != 0 { count - 1 } else { 1 };
@@ -508,6 +555,7 @@ impl Menu {
     fn leave(&mut self) {
         self.put_back();
         self.dragging = false;
+        self.exit_pending = false;
         self.edit = None;
     }
 
@@ -575,6 +623,12 @@ impl Menu {
                 if to != self.cursor[self.page] {
                     self.leave();
                     (self.note, self.cursor[self.page]) = (None, to);
+                } else if self.page == NATIVE_PAGE && to == on_page(NATIVE_PAGE).len() {
+                    if right {
+                        self.exit_pending = false;
+                    } else {
+                        self.act(CONFIRM);
+                    }
                 } else if !on_page(self.page).get(to).is_some_and(|o| has_track(o.def)) {
                     if self.edit.is_none() {
                         self.act(CONFIRM);
@@ -633,13 +687,17 @@ impl Menu {
 
     pub(super) fn show(&mut self) {
         self.limiter_seen = advisor::generation();
+        self.rr_paused = self.page == PICTURE_PAGE && render::raw::rr_paused();
         self.raw_seen = if self.page == PICTURE_PAGE { render::raw::status() } else { "" };
         overlay::show(if self.page == CONTROLS_PAGE { self.controls_panel() } else { self.panel(self.raw_seen) });
     }
 
     pub(super) fn panel(&mut self, raw_status: &str) -> Panel {
         let list = on_page(self.page);
-        let at = self.cursor[self.page].min(list.len().saturating_sub(1));
+        let all = list.len() + usize::from(self.page == NATIVE_PAGE);
+        let at = self.cursor[self.page].min(all.saturating_sub(1));
+        let exit = self.page == NATIVE_PAGE && at == list.len();
+        let paused = self.rr_paused || raw_status == render::raw::LOW_VRAM;
         let top = self.top[self.page].min(at);
         let about = match self.page {
             PICTURE_PAGE => "Display, performance, upscaling, and world density.",
@@ -648,7 +706,7 @@ impl Menu {
             WEATHER_PAGE => "The weather and the length of day and night.",
             _ => "Options only the native way to run the game has.",
         };
-        let count = span(WHEN_AT + 6, format!("{}/{}", (at + 1).min(list.len()), list.len()), Tone::Dim);
+        let count = span(WHEN_AT + 6, format!("{}/{}", (at + 1).min(all), all), Tone::Dim);
         let mut rows = vec![title_bar(self.page)];
         if self.page == WEATHER_PAGE {
             self.world_seen = settings::weather::world_line();
@@ -657,6 +715,12 @@ impl Menu {
         rows.extend([limiter_row(), row(Band::Plain, vec![span(1, about, Tone::Dim), count]), rule()]);
         for slot in 0..VISIBLE {
             let selected = top + slot == at;
+            if self.page == NATIVE_PAGE && top + slot == list.len() {
+                let value = if self.exit_pending { "Confirm exit?" } else { "To desktop" };
+                let spans = vec![span(LABEL_AT, "Exit Game", if selected { Tone::Heading } else { Tone::Text }), span(VALUE_AT, value, Tone::Later)];
+                rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
+                continue;
+            }
             let Some(o) = list.get(top + slot) else {
                 rows.push(row(Band::Plain, Vec::new()));
                 continue;
@@ -667,7 +731,10 @@ impl Menu {
                 continue;
             }
             let mut spans = vec![span(LABEL_AT, label(o.def), if selected { Tone::Heading } else { Tone::Text })];
-            if let Some((value, _)) = &o.fixed {
+            if o.def.target == Target::RayReconstruction && paused && edit.is_none() {
+                spans.push(span(VALUE_AT, "Paused", Tone::Later));
+                spans.push(span(WHEN_AT, "low VRAM", Tone::Later));
+            } else if let Some((value, _)) = &o.fixed {
                 spans.push(span(VALUE_AT, value.clone(), Tone::Fixed));
                 spans.push(span(WHEN_AT, "environment", Tone::Fixed));
             } else {
@@ -676,7 +743,7 @@ impl Menu {
                 let value = match edit {
                     Some(e) => format!("< {} >", text(o, pick(e))),
                     // A plain "on" is rendered as "Enabled" in the detail card.
-                    None if matches!(rt, Some(MaxRt::Inactive)) => "Saved on".into(),
+                    None if matches!(rt, Some(MaxRt::Inactive | MaxRt::Paused)) => "Saved on".into(),
                     None => text(o, o.pick),
                 };
                 spans.push(span(VALUE_AT, value, Tone::Value));
@@ -686,8 +753,21 @@ impl Menu {
         }
         rows.push(rule());
         let selected = list.get(at);
-        rows.extend(wrapped(selected.map_or("", |o| o.def.about), ABOUT_ROWS, Tone::Text));
+        let about = if exit { "Close the game and return to the desktop. Unsaved progress may be lost." } else { selected.map_or("", |o| o.def.about) };
+        rows.extend(wrapped(about, ABOUT_ROWS, Tone::Text));
         let (effect, tone, state) = match selected {
+            Some(o) if matches!(o.def.target, Target::PathTracing | Target::StandaloneRtao) => {
+                let reason = if o.def.target == Target::PathTracing {
+                    render::pt::suspended().map(|(_, why)| why)
+                } else {
+                    render::pt::rtao_held()
+                };
+                let detail = if render::pt::switch_pending() { "Waiting for the next frame reset." } else { reason.unwrap_or("Changes apply at the next frame reset.") };
+                (detail.into(), if reason.is_some() { Tone::Later } else { Tone::Now }, status(o))
+            }
+            Some(o) if o.def.target == Target::RayReconstruction && paused => (
+                "Super Resolution is in use until enough VRAM is available.".into(), Tone::Later, render::raw::LOW_VRAM.into()
+            ),
             Some(o) => match (&o.fixed, when_of(o.def)) {
                 (Some((value, by)), _) => {
                     let state = if o.def.target == Target::BeerRr { raw_status } else { "" };
@@ -703,6 +783,10 @@ impl Menu {
                 }
                 (None, when) => (when_said(when), when_text(when).1, status(o)),
             },
+            None if exit => {
+                let effect = if self.exit_pending { "Press A or Enter again to exit. Press B or Esc to cancel." } else { "Press A or Enter to review the exit confirmation." };
+                (effect.into(), Tone::Later, String::new())
+            }
             None => (String::new(), Tone::Dim, String::new()),
         };
         rows.extend(wrapped(&effect, EFFECT_ROWS, tone));
@@ -710,6 +794,7 @@ impl Menu {
         rows.push(row(Band::Plain, vec![span(1, self.note.clone().unwrap_or(state), status_tone)]));
         rows.push(rule());
         let hints = match selected {
+            _ if self.exit_pending => "A/Enter choose Exit Game   B/Esc cancel",
             Some(o) if self.edit.is_some() && has_track(o.def) => "Left/Right adjust   Down reset   A/Enter save   B/Esc cancel",
             Some(o) if self.edit.is_some() && previews(o.def) => "Left/Right preview   A/Enter keep   B/Esc cancel",
             _ if self.edit.is_some() => "Left/Right choose   A/Enter set   B/Esc cancel",

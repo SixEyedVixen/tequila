@@ -239,7 +239,8 @@ pub fn run(
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    let black_movies = larp_hle::modules::bink::BlackMovies { inner: &with_dlls };
+    show(&exe_name, image.bind_imports(&black_movies, policy)?);
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
@@ -272,6 +273,20 @@ pub fn run(
         }
         SleepInhibitGuard
     };
+    // TrueKeys is one of the title's DLLs here, so it is there only if the
+    // loader it stands in for has brought the renamed original along.
+    match larp_modman::truekeys::asked() {
+        Some(true) => larp_hle::modules::gameinput::yield_to_truekeys("LARP_TRUEKEYS=1"),
+        asked if dlls.iter().any(|(name, _)| name == larp_modman::truekeys::ORIGINAL)
+            && larp_modman::truekeys::stand_in(title_dir).is_some() =>
+        {
+            tracing::info!("TrueKeys: found in the game's folder and mapped with the title's DLLs");
+            if asked.is_none() {
+                larp_hle::modules::gameinput::yield_to_truekeys("found in the game's folder");
+            }
+        }
+        _ => {}
+    }
     // On-screen button prompts (PC keyboard key caps, PlayStation, or stock Xbox):
     //   LARP_PROMPTS env var overrides; otherwise `Prompts` in `bindings.ini`
     //   (`auto` selects PC keyboard key caps whenever `bindings.ini` is active).
@@ -317,6 +332,8 @@ pub fn run(
                         use larp_hle::modules::gameinput::LastInput;
                         match larp_hle::modules::gameinput::last_input() {
                             None => at_start,
+                            // (TrueKeys puts its own key caps in the title's pictures.)
+                            Some(LastInput::KeyboardMouse) if larp_hle::modules::gameinput::truekeys() => None,
                             Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
                             Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
                             Some(LastInput::Pad) => None,
@@ -395,6 +412,7 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
+    crate::csm_tuning::install(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
     // SAFETY: the image matches the original hash and the title has not started.
@@ -489,6 +507,8 @@ pub fn run(
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::population(&hash, image.base());
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::color_filter::install(&hash, image.base()) };
     crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     // The season of the last session, kept beside settings.ini.

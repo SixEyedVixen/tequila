@@ -47,6 +47,17 @@ const LOOK: Duration = Duration::from_millis(200);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const IDLE_PRIORITY_CLASS: u32 = 0x40;
 
+/// Whether `LARP_STEADY_INDIRECT_LIGHT` asks for the pack's own indirect-light shader (`0` or `off`),
+/// matching `tequila_pc::render::renewed::light_stays`.
+fn steady_light_key() -> &'static str {
+    let off = std::env::var("LARP_STEADY_INDIRECT_LIGHT")
+        .is_ok_and(|v| {
+            let s = v.trim();
+            s == "0" || s.eq_ignore_ascii_case("off")
+        });
+    if off { "steady=0" } else { "steady=1" }
+}
+
 /// What the pipelines are made for.
 fn name(card: &str, folder: &Path) -> String {
     let file = |name: &str| {
@@ -54,7 +65,7 @@ fn name(card: &str, folder: &Path) -> String {
         let time = is.as_ref().and_then(|m| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |t| t.as_nanos());
         format!("{} {time}", is.map_or(0, |m| m.len()))
     };
-    let of = [card, &folder.to_string_lossy(), &file("render.pack"), &file("render.pipelines"), &file("D3D12/D3D12Core.dll")].join("\n");
+    let of = [card, &folder.to_string_lossy(), &file("render.pack"), &file("render.pipelines"), &file("D3D12/D3D12Core.dll"), steady_light_key()].join("\n");
     blake3::hash(of.as_bytes()).to_hex().to_string()
 }
 
