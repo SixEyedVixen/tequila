@@ -624,6 +624,25 @@ impl PadLayout {
         self.0 = (self.0 & !(15 << shift)) | (u64::from(from ^ to) << shift);
     }
 
+    /// The same layout with LT and RT left where they are, for the minigames
+    /// that read the triggers themselves. What a trigger's place was taken by
+    /// goes where that trigger went, so no two sources share a button.
+    pub(crate) fn with_literal_triggers(self) -> Self {
+        const TRIGGERS: [u8; 2] = [9, 12];
+        let mut result = Self::default();
+        for from in (0..14).filter(|from| !TRIGGERS.contains(from)) {
+            let mut to = self.source(from);
+            for _ in TRIGGERS {
+                if TRIGGERS.contains(&to) {
+                    to = self.source(to);
+                }
+            }
+            // Only a layout that is no permutation still ends on a trigger.
+            result.set(from, if TRIGGERS.contains(&to) { from } else { to });
+        }
+        result
+    }
+
     #[cfg(test)]
     pub(crate) fn with_routes(routes: &[(u8, u8)]) -> Self {
         let mut result = Self::default();

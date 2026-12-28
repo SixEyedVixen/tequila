@@ -2650,15 +2650,21 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         rs_mouse_held,
     );
     m.triggers.step(now, mode, [aiming, b.axes[1].iter().copied().any(&held)], mode.trim(b, held));
+    let on_foot_buttons = foot_gameplay && !any_cinematic && !minigame_override;
     // Both workouts and drills expect literal LT/RT even on a remapped layout.
-    let on_foot = foot_gameplay && !any_cinematic && !minigame_override && !mode.paired();
+    // The other buttons go on following it: the shooting range is a drill on
+    // the title's own on-foot layout (#173).
+    let literal_triggers = mode.paired();
+    let on_foot = on_foot_buttons && !literal_triggers;
     let mut gameplay_controls = GameplayControls::default();
     // Menus, quick navigation, F5 and physical pads retain their own icons.
     let route_driving = in_world && driving && !radial_wheel && !quick_nav && !any_cinematic;
-    let selected = if (on_foot && b.auto_pad_layout) || route_driving {
+    let selected = if (on_foot_buttons && b.auto_pad_layout) || route_driving {
         let detected = crate::native_actions::pad_layout(seat);
-        let next = if on_foot { on_foot_layout(b, detected) } else { detected };
-        m.routing.select(b, seat, next, keys, held)
+        let next = if on_foot_buttons { on_foot_layout(b, detected) } else { detected };
+        // After the choice: a key held into the minigame keeps the old layout.
+        let layout = m.routing.select(b, seat, next, keys, held);
+        if literal_triggers { layout.with_literal_triggers() } else { layout }
     } else {
         m.routing = HeldLayout::default();
         PadLayout::default()
@@ -2667,6 +2673,9 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         gameplay_controls.layout = selected;
         gameplay_controls.shoulder_bound = crate::native_actions::shoulder_bound();
         gameplay_controls.sprint_tap_release = sprint_tap_release && !unlocked && !positional_stick;
+        foot_caps(selected)
+    } else if on_foot_buttons {
+        gameplay_controls.layout = selected;
         foot_caps(selected)
     } else if route_driving {
         gameplay_controls.layout = selected;
@@ -4258,6 +4267,41 @@ mod tests {
                 assert_eq!(caps, larp_game::prompts::KeyCapLayout::default());
             }
         }
+    }
+
+    #[test]
+    fn trigger_minigames_keep_the_layout_of_the_buttons_and_literal_triggers() {
+        let b = parse(DEFAULT_BINDINGS_INI).unwrap();
+        // The shooting range's Standard layout (#173), alone and with the triggers moved.
+        let standard = [(6, 10), (10, 5), (7, 6), (5, 7)];
+        let moved = [(9, 8), (8, 9), (12, 11), (11, 12)];
+        for routes in [standard.to_vec(), [standard, moved].concat()] {
+            let layout = on_foot_layout(&b, PadLayout::with_routes(&routes)).with_literal_triggers();
+            assert_eq!(layout, PadLayout::with_routes(&standard));
+            assert_eq!(route_bits(layout, LT | RT), LT | RT);
+            let press = |vk| {
+                let keys = [ks(vk)];
+                let pad = eval_pad(
+                    &b, |vk| key_held(&keys, vk), &keys, Seat::None, false, false, UiMode::None, PadState::default(),
+                    0, [0.0; 2], GameplayControls { layout, ..Default::default() },
+                );
+                (pad.buttons, pad.left_trigger, pad.right_trigger)
+            };
+            // Shift still sprints, Space jumps, Ctrl crouches and R reloads.
+            assert_eq!(press(0xa0), (LEFT_STICK, 0.0, 0.0));
+            assert_eq!(press(0x20), (A, 0.0, 0.0));
+            assert_eq!(press(0xa2), (B, 0.0, 0.0));
+            assert_eq!(press(b'R'), (X, 0.0, 0.0));
+            assert_eq!(press(2), (0, 1.0, 0.0));
+            assert_eq!(press(1), (0, 0.0, 1.0));
+        }
+        // A button whose way led through both triggers comes out behind them.
+        let through = PadLayout::with_routes(&[(6, 9), (9, 12), (12, 7), (7, 6)]).with_literal_triggers();
+        assert_eq!(through, PadLayout::with_routes(&[(6, 7), (7, 6)]));
+        // Two sources on one trigger: nothing presses it but its own key.
+        let broken = PadLayout::with_routes(&[(6, 9)]).with_literal_triggers();
+        assert_eq!(broken, PadLayout::default());
+        assert_eq!(PadLayout::default().with_literal_triggers(), PadLayout::default());
     }
 
     #[test]
