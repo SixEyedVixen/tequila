@@ -249,6 +249,38 @@ fn f10_changes_the_pad_shortcut_live_and_the_camera_only_for_this_session() {
 }
 
 #[test]
+fn the_first_person_key_is_changed_at_once_and_kept() {
+    use tequila_input::first_person_key;
+    let _one = settings::alone();
+    let folder = folder("first-person-key");
+    let file = folder.join("settings.ini");
+    for (text, key) in [("insert", Some(0x2D)), ("OFF", None), ("default", Some(0x76)), ("pause", Some(0x13)), ("nonsense", Some(0x76))] {
+        std::fs::write(&file, format!("[picture]\nfirst_person_key = {text}\n")).unwrap();
+        settings::load(file.clone());
+        assert_eq!(first_person_key(), key, "{text}");
+    }
+    let mut menu = menu::Menu::default();
+    let press = |m: &mut menu::Menu, key| {
+        m.poll(key, &[]);
+        m.poll(0, &[]);
+    };
+    press(&mut menu, f1::TOGGLE);
+    menu.page = menu::HDR_FX_PAGE;
+    menu.cursor[menu.page] = menu.rows().iter().position(|&key| key == "first_person_key").unwrap();
+    // One step back from the default is the last choice.
+    press(&mut menu, menu::CONFIRM);
+    press(&mut menu, menu::LEFT);
+    press(&mut menu, menu::CONFIRM);
+    assert_eq!(first_person_key(), None);
+    assert!(std::fs::read_to_string(&file).unwrap().contains("first_person_key = off"));
+    settings::load(file.clone());
+    assert_eq!(first_person_key(), None);
+    press(&mut menu, f1::TOGGLE);
+    tequila_input::set_first_person_key(None);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn f10_opens_tequilas_menu_and_what_is_chosen_is_kept() {
     let _one = settings::alone();
     let folder = folder("own-menu");

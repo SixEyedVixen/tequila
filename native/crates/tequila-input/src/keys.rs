@@ -4,7 +4,7 @@
 //! would be missed that way, so the window's messages count the presses: one that no frame has shown is shown in the next one, and two are
 //! shown as down, up, down.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use windows_sys::Win32::Foundation::HWND;
@@ -15,8 +15,32 @@ use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 /// The mouse's buttons, as virtual keys.
 pub(crate) const MOUSE: Keys = Keys([1 << 1 | 1 << 2 | 1 << 4 | 1 << 5 | 1 << 6, 0, 0, 0]);
+const F7: u8 = 0x76;
+/// The key for first and third person (the setting `first_person_key`); 0: none.
+static FIRST_PERSON: AtomicU8 = AtomicU8::new(F7);
+
+/// The key that switches first and third person, if there is one.
+pub fn first_person_key() -> Option<u8> {
+    Some(FIRST_PERSON.load(Relaxed)).filter(|&vk| vk != 0)
+}
+
+/// Another key for it, 0 for none (none given: F7).
+pub fn set_first_person_key(vk: Option<u8>) {
+    FIRST_PERSON.store(vk.unwrap_or(F7), Relaxed);
+}
+
+/// The keys the game may be given while `first_person` is the key for that view: F7 too, once it is not.
+fn game_keys(first_person: Option<u8>) -> Keys {
+    let mut keys = GAME_KEYS;
+    keys.insert(F7);
+    if let Some(vk) = first_person {
+        keys.remove(vk);
+    }
+    keys
+}
+
 /// The keys the game may be given: of Shift, Ctrl and Alt the side, never the key without one. F1, F3, F7, F9 and F10 are not among them, which are
-/// the program's own (the settings, the figures' panel, first person, that panel's sizes, the settings again).
+/// the program's own (the settings, the figures' panel, first person, that panel's sizes, the settings again; [`game_keys`] for another than F7).
 const GAME_KEYS: Keys = {
     let mut keys = MOUSE;
     let mut vk = 0x08;
@@ -189,7 +213,7 @@ impl Asked {
         let mut ask = self.known;
         ask.0[usize::from(self.turn / 64)] |= 0xFFFF << (self.turn % 64);
         self.turn = self.turn.wrapping_add(16);
-        let down = ask.and(GAME_KEYS).iter().filter(|&vk| is_down(vk)).collect();
+        let down = ask.and(game_keys(first_person_key())).iter().filter(|&vk| is_down(vk)).collect();
         self.known = self.known.or(down);
         down
     }
@@ -293,7 +317,7 @@ pub(crate) fn window_message(message: u32, wparam: usize, lparam: isize) {
     match message {
         wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN => {
             let vk = key(wparam as u8, lparam);
-            if GAME_KEYS.has(vk) {
+            if game_keys(first_person_key()).has(vk) {
                 asked().known.insert(vk);
                 // Only a key that was up before: one held down repeats itself.
                 if lparam & 1 << 30 == 0 && !crate::held_out() {
@@ -540,6 +564,19 @@ mod tests {
             assert!(!GAME_KEYS.has(vk));
         }
         assert_eq!(GAME_KEYS.iter().count(), 5 + 247 - 8);
+    }
+
+    #[test]
+    fn the_game_gets_every_key_but_the_one_chosen_for_first_person() {
+        const INSERT: u8 = 0x2D;
+        assert_eq!(game_keys(Some(F7)), GAME_KEYS);
+        let moved = game_keys(Some(INSERT));
+        assert!(moved.has(F7) && !moved.has(INSERT));
+        let none = game_keys(None);
+        assert!(none.has(F7) && none.has(INSERT));
+        for keys in [moved, none] {
+            assert!([0x70, 0x72, 0x78, 0x79].iter().all(|&vk| !keys.has(vk)));
+        }
     }
 
     #[test]

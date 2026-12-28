@@ -73,6 +73,8 @@ pub enum Target {
     FirstPerson,
     /// Horizontal field of view in whole degrees at 16:9. Default leaves the camera alone.
     FirstPersonFov,
+    /// The key that switches first and third person, as a virtual key: 0 none.
+    FirstPersonKey,
     /// One of the title's screen effects ([`ScreenEffect`]): 0 left out, 1 kept (the
     /// title's own look).
     ScreenEffect(ScreenEffect),
@@ -134,6 +136,7 @@ impl Target {
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
+            Target::FirstPersonKey => Some("f7"),
             Target::ScreenEffect(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
@@ -167,6 +170,7 @@ impl Target {
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov
+            | Target::FirstPersonKey
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
@@ -623,6 +627,11 @@ const PANEL_SCALES: &[Choice] = &[
     c("200%", 2.0),
 ];
 
+/// `first_person_key`: F7, or a key that neither the layer nor the default bindings use.
+const FIRST_PERSON_KEYS: &[Choice] = &[
+    c("f7", 0x76 as f64), c("insert", 0x2D as f64), c("home", 0x24 as f64), c("end", 0x23 as f64),
+    c("pause", 0x13 as f64), c("scrolllock", 0x91 as f64), c("off", 0.0),
+];
 /// `perf_alerts`, in the order the launcher and F10 offer them.
 const PERF_ALERTS: &[Choice] = &[c("auto", 1.0), c("always", 2.0), c("off", 0.0)];
 
@@ -1076,6 +1085,16 @@ pub const SETTINGS: &[Setting] = &[
             100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
             110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
         ]),
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "first_person_key",
+        page: Page::Picture,
+        label: "First-person key",
+        about: "The key that switches first and third person. Off leaves F7 to the game.",
+        target: Target::FirstPersonKey,
+        choices: TitleChoices::Fixed(FIRST_PERSON_KEYS),
         when: When::Now,
         env: None,
     },

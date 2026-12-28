@@ -196,7 +196,6 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     const F2: usize = 0x71;
     const F3: usize = 0x72;
     const F4: usize = 0x73;
-    const F7: usize = 0x76;
     const F9: usize = 0x78;
     const F10: usize = 0x79;
     const F11: usize = 0x7A;
@@ -246,7 +245,7 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
         // (With nothing to dismiss the key is the game's.)
         WM_KEYDOWN if ours && wparam == F11 && !again && tequila::dismiss() => true,
         // (Also with the menu open.)
-        WM_KEYDOWN if ours && wparam == F7 && open() && !tequila::others() => {
+        WM_KEYDOWN if ours && tequila_input::first_person_key().is_some_and(|vk| wparam == usize::from(vk)) && open() && !tequila::others() => {
             if !again {
                 settings::change_first_person();
             }
