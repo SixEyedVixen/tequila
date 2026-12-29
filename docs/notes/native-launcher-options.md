@@ -34,6 +34,7 @@ arguments, the launcher also sets as variables for Native (`environment` in
 | Ultimate Edition, Vice City pack | `LARP_OWNED` | yes | |
 | DLSS Render Preset | `LARP_DLSS_PRESET` | yes, letters and numbers | |
 | DLSS INT8 | `LARP_DLSS_INT8`, `_DIR` | yes | the package beside `tequila.exe` or the folder named; the library says itself whether the card can |
+| DLSS INT8 Frame Generation Engine | `LARP_DLSS_INT8_FG_ENGINE=xess`, unset for DLSS | yes | writes `[FrameGeneration] Engine=XeSS` into the package's `dlssg_sm86.ini`; without `dlssg_sm86\xefg\xefg_kernels.dll` both stay with DLSS and say so in the log. With DLSS that file is what it was before the option |
 | Texture Mip Bias | `LARP_MIP_BIAS` | yes, `stable` too | |
 | CPU Profile | the two below | yes | `LARP_CORES` works natively too, but the launcher does not set it for either |
 | Subrender Workers | `LARP_SUBRENDER_WORKERS` | yes, 5 up to what the game allows, and `auto` | |
@@ -51,6 +52,7 @@ arguments, the launcher also sets as variables for Native (`environment` in
 | Other controllers' LED | `LARP_XBOX_LED` | yes | |
 | DirectStorage cache | `LARP_DSTORAGE_CACHE_GB` | yes | without it 256 GB, as in classic; what was not used for longest goes first |
 | MFG-Unlocker, its file | `LARP_MFG_UNLOCKER` | yes | |
+| XeMFG | `LARP_XEMFG=1`, unset for off | yes | both then load the unlocker on cards that are not NVIDIA's too. The launcher copies Intel's two files from `xess` to `RTXMFG-XeSS` beside the unlocker and sets `"xemfgStandalone": 1` in `MFG-Unlocker\RTXMFG-Universal.json`, and takes back both, and only what it did itself, when the option is off. The files are not copied for everyone: 1.8.2 puts hooks into DLSS frame generation's starts as soon as it finds them |
 | Shader replacements | `LARP_SHADER_REPLACE` | the folder: no; `0`: yes | a folder of translated programs has nothing to replace here. `0` and `LARP_SHADER_REPLACE_SKIP` run the game's own programs instead of Tequila's. Row says so |
 
 ## Variables without an option

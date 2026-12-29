@@ -2471,6 +2471,66 @@ fn env_enabled() -> bool {
     *ON.get_or_init(|| parse_enabled(std::env::var("LARP_WEATHER_FIX").ok().as_deref()))
 }
 
+/// Whether `LARP_WEATHER` asks for every weather in turn.
+fn wants_varied(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("varied"))
+}
+
+/// Every weather in turn, as in the native version (`engine/weathers.rs`; from Darner's
+/// `weather.rs`, GPL-3.0-or-later). The entry of the title's cycle becomes `t * 67 % n`, `n` the
+/// number of entries (181 at the most), and is the type itself; the one before it is the entry of
+/// `t - 1`. Six places read it: where, what is there, what goes there (whole instructions).
+const VARIED: [(usize, &str, &str); 6] = [
+    // The clock's entry.
+    (
+        0x158_1320,
+        "488b1511525c09488d0c49448b4704488b4cca084b8d14800fb74cd110",
+        "448b47046bc0430fb70d02525c0981f9b50000007605b9b50000006690",
+    ),
+    // The entry's type.
+    (0x158_13DD, "488b44d008428b0480", "4489c0660f1f440000"),
+    // The type before it.
+    (
+        0x237_0F00,
+        "8b11488b052f567d08448b4104488d14524f8d0480488b54d0088b41084e8b4cc208420fb74cc210ffc831d2f7f1418b0491488d048048c1e004480305e7557d08c3",
+        "8b41080fb70d26567d0881f9b50000007605b9b50000006bd14301d083e84331d2f7f189d0488d048048c1e004480305f4557d08c3cccccccccccccccccccccccccc",
+    ),
+    // The entry's type, in three more places.
+    (0x5EA_B53A, "448b050fb0c904488b44d008428b0480", "8b0510b0c904662e0f1f840000000000"),
+    (0x237_1EEC, "488b44d0088b0488", "89c8660f1f440000"),
+    (0x237_1F50, "488b44d0088b0c88", "89c9660f1f440000"),
+];
+
+fn hex(text: &str) -> Result<Vec<u8>, String> {
+    text.as_bytes()
+        .chunks(2)
+        .map(|pair| std::str::from_utf8(pair).ok().and_then(|p| u8::from_str_radix(p, 16).ok()))
+        .collect::<Option<_>>()
+        .ok_or_else(|| format!("not hex: {text}"))
+}
+
+/// Puts [`VARIED`] in: all six places, or none.
+///
+/// # Safety
+/// As [`larp_loader::patch`], for each place in the image mapped at `base`.
+unsafe fn put_varied(base: usize) -> Result<(), String> {
+    let mut sites = Vec::with_capacity(VARIED.len());
+    for (rva, old, new) in VARIED {
+        sites.push((base + rva, hex(old)?, hex(new)?));
+    }
+    for (i, (at, old, new)) in sites.iter().enumerate() {
+        // SAFETY: by contract; the bytes there are compared first.
+        if let Err(e) = unsafe { larp_loader::patch(*at, old, new) } {
+            for (at, old, _) in sites[..i].iter().rev() {
+                // SAFETY: as above; these bytes stood there.
+                unsafe { restore_code_bytes(*at, old) };
+            }
+            return Err(e.to_string());
+        }
+    }
+    Ok(())
+}
+
 /// Atomically places the 1 byte patch + 10 detours; if ANY site fails to patch
 /// or detour, rolls back every previously placed site and clears its original
 /// trampoline pointer so the title is never left half-patched (review fix on
@@ -2530,13 +2590,24 @@ pub fn installed() -> bool {
 
 /// Installs the dynamic weather and season fixes in the mapped image at `base`
 /// if this build has a weather hook table (`larp_game::hooks::Hooks::weather`).
-/// Call before the title runs.
+/// Call before the title runs. `LARP_WEATHER=varied` goes before the fixes.
 pub fn install(blake3_hex: &str, base: usize) {
+    let known = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.weather);
+    if wants_varied(std::env::var("LARP_WEATHER").ok().as_deref()) && known.is_some() {
+        // SAFETY: the table is for this exact image, mapped at `base`, and no title code runs yet.
+        match unsafe { put_varied(base) } {
+            Ok(()) => {
+                tracing::info!("weather: goes through all types in turn (LARP_WEATHER=varied); the fixes stay out");
+                return;
+            }
+            Err(why) => tracing::warn!("weather: LARP_WEATHER=varied left out: {why}"),
+        }
+    }
     if !env_enabled() {
-        tracing::debug!("weather: not installed (LARP_WEATHER_FIX=1 installs the fixes)");
+        tracing::info!("weather: disabled (LARP_WEATHER_FIX=0)");
         return;
     }
-    let Some(w) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.weather) else {
+    let Some(w) = known else {
         tracing::debug!("weather: no hook table for this build");
         return;
     };
@@ -3161,5 +3232,70 @@ mod tests {
             assert!(!wd.see_clock(100, start + CLOCK_RUNNING_WINDOW + Duration::from_secs(sec)));
         }
         assert!(wd.see_clock(101, start + CLOCK_RUNNING_WINDOW + Duration::from_secs(600)));
+    }
+}
+
+#[cfg(test)]
+mod varied_tests {
+    use super::{VARIED, hex, put_varied, wants_varied};
+
+    const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+    #[test]
+    fn varied_is_asked_for_by_name_alone() {
+        assert!(wants_varied(Some("varied")) && wants_varied(Some(" Varied ")));
+        for other in [None, Some(""), Some("1"), Some("game"), Some("rain")] {
+            assert!(!wants_varied(other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn varied_reads_the_weathers_own_numbers() {
+        let g = larp_game::hooks::hooks(BUILD).and_then(|h| h.weather).expect("weather hook table").globals;
+        for (rva, old, new) in VARIED {
+            assert_eq!(hex(old).unwrap().len(), hex(new).unwrap().len(), "+{rva:#x}");
+        }
+        // Where the four bytes at `from` lead, of an instruction that ends at `next`.
+        let leads = |site: usize, from: usize, next: usize| {
+            let b = hex(VARIED[site].2).unwrap();
+            (VARIED[site].0 + next).wrapping_add_signed(i32::from_le_bytes(b[from..from + 4].try_into().unwrap()) as isize)
+        };
+        assert_eq!([leads(0, 10, 14), leads(2, 6, 10)], [g.day_patterns_count; 2]);
+        assert_eq!(leads(2, 0x30, 0x34), g.day_patterns_ptr);
+        for n in [5u32, 100, 181] {
+            assert!((1..2000).all(|t| (t * 67 % n + 67 * n - 67) % n == (t - 1) * 67 % n), "{n}");
+        }
+    }
+
+    /// All six places are written, or the title stays as it was.
+    #[test]
+    fn varied_goes_in_whole_or_not_at_all() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // SAFETY: a range of this test's own; only the places committed here are touched.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 0x5EB_0000, MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            for (rva, old, _) in VARIED {
+                let old = hex(old).unwrap();
+                assert!(!VirtualAlloc((base + rva) as *const _, old.len(), MEM_COMMIT, PAGE_READWRITE).is_null());
+                std::ptr::copy_nonoverlapping(old.as_ptr(), (base + rva) as *mut u8, old.len());
+            }
+            let there = |new: bool| {
+                VARIED.iter().all(|&(rva, old, to)| {
+                    let want = hex(if new { to } else { old }).unwrap();
+                    std::slice::from_raw_parts((base + rva) as *const u8, want.len()) == want
+                })
+            };
+            let last = (base + VARIED[5].0) as *mut u8;
+            *last ^= 0xFF;
+            assert!(put_varied(base).is_err());
+            *last ^= 0xFF;
+            assert!(there(false), "a place that does not fit leaves all as they were");
+            assert_eq!(put_varied(base), Ok(()));
+            assert!(there(true));
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+        }
     }
 }

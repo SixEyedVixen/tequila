@@ -2467,11 +2467,6 @@ fn parse_enabled(value: Option<&str>) -> bool {
     }
 }
 
-/// Whether the player's variable asks for the fixes by name. (They are on without it, but not beside [`super::weathers`].)
-pub(super) fn asked() -> bool {
-    std::env::var("LARP_WEATHER_FIX").is_ok_and(|v| !v.trim().is_empty() && parse_enabled(Some(&v)))
-}
-
 fn env_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_enabled(std::env::var("LARP_WEATHER_FIX").ok().as_deref()))
@@ -2542,7 +2537,7 @@ pub(super) fn install(base: usize) {
         tracing::info!("weather: the fixes are off (LARP_WEATHER_FIX)");
         return;
     }
-    if super::weathers::in_turn() && !asked() {
+    if super::weathers::in_turn() {
         tracing::info!("weather: left out, the weather goes through all types by the player's setting");
         return;
     }

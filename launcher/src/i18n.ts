@@ -6,7 +6,7 @@
 
 export type Language =
   | 'auto' | 'en' | 'ar' | 'zh-CN' | 'zh-TW' | 'es' | 'pt-BR' | 'pt-PT' | 'fr'
-  | 'de' | 'ru' | 'it' | 'pl' | 'tr' | 'ja' | 'ko'
+  | 'de' | 'ru' | 'it' | 'pl' | 'tr' | 'ja' | 'ko' | 'vi'
 
 export const LAUNCHER_LANGUAGES: readonly [Language, string][] = [
   ['auto', 'Follow system language'],
@@ -25,6 +25,7 @@ export const LAUNCHER_LANGUAGES: readonly [Language, string][] = [
   ['tr', 'Türkçe'],
   ['ja', '日本語'],
   ['ko', '한국어'],
+  ['vi', 'Tiếng Việt'],
 ]
 
 type Locale = Exclude<Language, 'auto'>
@@ -50,6 +51,7 @@ const catalogs: Record<Locale, () => Promise<Messages>> = {
   'tr': () => merge(import('./locales/custom/tr'), import('./locales/tr'), import('./locales/tequila/tr')),
   'ja': () => merge(import('./locales/custom/ja'), import('./locales/ja'), import('./locales/tequila/ja')),
   'ko': () => merge(import('./locales/custom/ko'), import('./locales/ko'), import('./locales/tequila/ko')),
+  'vi': () => merge(import('./locales/vi'), import('./locales/tequila/vi')),
 }
 
 const STORAGE_KEY = 'tequila.language'

@@ -25,6 +25,14 @@ pub fn third_party_bindings() -> bool {
 /// never moves. Both engines read it while they run: no shader is made again for it.
 pub const FG_CAMERA_REAL: &str = "real";
 pub const FG_CAMERA_PROJECTION: &str = "projection";
+
+/// The cap on all pictures shown, the generated ones too, in the words `LARP_FRAME_CAP` takes: none, somewhat below the
+/// screen's refresh, or so many a second.
+pub const FRAME_CAP_OFF: &str = "off";
+pub const FRAME_CAPS: [&str; 10] = [FRAME_CAP_OFF, "auto", "30", "60", "90", "120", "144", "165", "180", "240"];
+/// The engines of the DLSS INT8 package's frame generation, in the words `LARP_DLSS_INT8_FG_ENGINE` takes.
+pub const FG_ENGINE_DLSS: &str = "dlss";
+pub const FG_ENGINE_XESS: &str = "xess";
 pub const THEME_TOKENS: &[&str] = &[
     "bg",
     "bg-elevated",
@@ -87,6 +95,7 @@ pub struct LaunchOptions {
     pub console: String,
     pub resolution: String,
     pub skip_intro: bool,
+    pub fast_startup: bool,
     pub stream_budget: Option<u64>,
     pub card_budget: Option<u64>,
     pub kept_mips_mb: Option<u64>,
@@ -100,11 +109,17 @@ pub struct LaunchOptions {
     /// Classic AMD RX 6000 (RDNA 2) foliage outline fix (`LARP_KILLS_GO_ON=all`, adapted from zadyma / mati Classic).
     /// Off by default leaves `LARP_KILLS_GO_ON` unset so non-RX-6000 AMD cards keep 0.8's built-in default.
     pub amd_foliage_fix: bool,
+    /// Native AMD RX 6000 (RDNA 2) ray-tracing shadow fixes (`LARP_RDNA2_BENT_CONES`, `LARP_RDNA2_NIGHT_SHADOWS`, by zadyma).
+    /// On by default; when off, passes `=0` for both variables so Native runs the unpatched pack shaders.
+    pub rdna2_shadow_fix: bool,
     pub ultimate_edition: bool,
     pub vice_city_pack: bool,
     pub dlss_preset: String,
     pub rr_preset: String,
     pub dlss_int8: String,
+    /// What the DLSS INT8 package makes the pictures between two with (`LARP_DLSS_INT8_FG_ENGINE`):
+    /// [`FG_ENGINE_DLSS`], as it always did, or [`FG_ENGINE_XESS`]. Missing in older files: DLSS.
+    pub dlss_int8_fg_engine: String,
     pub rt: String,
     /// 0.8.0's own switch for what is Ray Reconstruction's "force on" now (`LARP_RR_FORCE=1`). It has no row
     /// any more: [`settings::take_over_rr_force`] moves it into the setting.
@@ -174,6 +189,8 @@ pub struct LaunchOptions {
     pub ds_trigger_strength: String,
     pub ds_lightbar: String,
     pub xbox_led: String,
+    /// Off stops the Xbox trigger motors alone (`LARP_IMPULSE_TRIGGERS=0`); grip rumble stays.
+    pub xbox_triggers: bool,
     pub ds_haptics: bool,
     /// What plays on the DualSense's own speaker: "off", "police" (the police radio alone) or "all".
     #[serde(deserialize_with = "ds_speaker_choice")]
@@ -206,8 +223,17 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
+    /// The MFG Unlocker makes its pictures with Intel's XeSS ("XeMFG standalone", `xemfg.rs`). Off by default.
+    pub xemfg_standalone: bool,
     /// [`FG_CAMERA_REAL`] or [`FG_CAMERA_PROJECTION`]. Missing in files from before 0.7.0: real.
     pub fg_camera: String,
+    /// One of [`FRAME_CAPS`]. Missing in files from before 0.8.2-rc5: off.
+    pub frame_cap: String,
+    /// The Debug tab's text ([`crate::debug_vars`]), one variable to a line.
+    pub debug_vars: String,
+    /// Updates may also be the dev and release-candidate builds of [`crate::updater::DEV_REPO`]. On by default,
+    /// also for files from before the option. Off: that repository is not asked at all.
+    pub allow_dev_updates: bool,
 }
 
 fn deserialize_mip_bias<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
@@ -278,6 +304,7 @@ impl Default for LaunchOptions {
             console: default_console().into(),
             resolution: DEFAULT.into(),
             skip_intro: true,
+            fast_startup: true,
             stream_budget: None,
             card_budget: None,
             kept_mips_mb: None,
@@ -286,11 +313,13 @@ impl Default for LaunchOptions {
             prewarm_reviewed: true,
             rain_barriers: None,
             amd_foliage_fix: false,
+            rdna2_shadow_fix: true,
             ultimate_edition: false,
             vice_city_pack: false,
             dlss_preset: DEFAULT.into(),
             rr_preset: DEFAULT.into(),
             dlss_int8: "off".into(),
+            dlss_int8_fg_engine: FG_ENGINE_DLSS.into(),
             rt: "hardware".into(),
             rr_force: false,
             fog_filter: DEFAULT.into(),
@@ -323,6 +352,7 @@ impl Default for LaunchOptions {
             ds_trigger_strength: "strong".into(),
             ds_lightbar: "dynamic".into(),
             xbox_led: "auto".into(),
+            xbox_triggers: true,
             ds_haptics: true,
             ds_speaker: "off".into(),
             ds_speaker_reviewed: true,
@@ -349,7 +379,11 @@ impl Default for LaunchOptions {
             dstorage_cache_gb: None,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
+            xemfg_standalone: false,
             fg_camera: FG_CAMERA_REAL.into(),
+            frame_cap: FRAME_CAP_OFF.into(),
+            debug_vars: String::new(),
+            allow_dev_updates: true,
         }
     }
 }
@@ -572,6 +606,10 @@ impl Config {
                     dirty = true;
                 }
                 dirty |= config.repair_values();
+                if config.launch.drop_idle_card_budget(crate::settings::detected_vram) {
+                    eprintln!("launcher: Card VRAM Budget set back to Auto: the saved limit was not below what the graphics card has");
+                    dirty = true;
+                }
                 if dirty && let Err(error) = config.save(base) {
                     eprintln!("launcher: could not save the repaired configuration: {error:#}");
                 }
@@ -631,6 +669,9 @@ impl Config {
         if !dlss_int8_supported(&launch.dlss_int8) {
             launch.dlss_int8 = defaults.dlss_int8;
         }
+        if !fg_engine_supported(&launch.dlss_int8_fg_engine) {
+            launch.dlss_int8_fg_engine = defaults.dlss_int8_fg_engine;
+        }
         if !prepare_mode_supported(&launch.prepare_mode) {
             launch.prepare_mode = defaults.prepare_mode;
         }
@@ -642,6 +683,9 @@ impl Config {
         }
         if !fg_camera_supported(&launch.fg_camera) {
             launch.fg_camera = defaults.fg_camera;
+        }
+        if !FRAME_CAPS.contains(&launch.frame_cap.as_str()) {
+            launch.frame_cap = defaults.frame_cap;
         }
         if !TROPHY_SIZES.contains(&launch.trophy_size.as_str()) {
             launch.trophy_size = defaults.trophy_size;
@@ -675,6 +719,7 @@ impl Config {
         ensure!(rr_preset_supported(&options.rr_preset), "Choose a supported Ray Reconstruction preset");
         ensure!(fog_filter_supported(&options.fog_filter), "Turn the fog and smoke filter on or off");
         ensure!(dlss_int8_supported(&options.dlss_int8), "Choose a supported DLSS INT8 mode");
+        ensure!(fg_engine_supported(&options.dlss_int8_fg_engine), "Choose DLSS or XeSS for DLSS INT8 frame generation");
         ensure!(
             matches!(options.rt.as_str(), "hardware" | "off"),
             "Choose a ray tracing mode"
@@ -695,6 +740,7 @@ impl Config {
             "Choose a supported CPU profile"
         );
         ensure!(fg_camera_supported(&options.fg_camera), "Choose a supported Frame Generation camera");
+        ensure!(FRAME_CAPS.contains(&options.frame_cap.as_str()), "Choose a supported total FPS cap");
         ensure!(
             TROPHY_SIZES.contains(&options.trophy_size.as_str())
                 && TROPHY_PLACES.contains(&options.trophy_place.as_str())
@@ -847,6 +893,10 @@ fn dlss_int8_supported(value: &str) -> bool {
     matches!(value, "off" | "auto-precision" | "auto-performance" | "m-int8" | "m-perf" | "l-int8" | "l-perf")
 }
 
+fn fg_engine_supported(value: &str) -> bool {
+    matches!(value, FG_ENGINE_DLSS | FG_ENGINE_XESS)
+}
+
 fn mip_bias_mode_supported(value: &str) -> bool {
     matches!(value, "stable" | "auto-soft" | "auto" | "off")
 }
@@ -861,6 +911,23 @@ fn texture_policy_supported(value: &str) -> bool {
 
 fn rain_barriers_supported(value: &str) -> bool {
     value == "off"
+}
+
+impl LaunchOptions {
+    /// A Card VRAM Budget not below the card's own memory limits nothing: both versions go by the lower of it and what
+    /// Windows gives. It can come from another PC (a shared settings file) and reads as if the player had raised the
+    /// budget, so it goes back to Auto. `vram`: the card's bytes, 0 when unknown, asked only when there is a limit. Returns
+    /// whether it did.
+    pub(crate) fn drop_idle_card_budget(&mut self, vram: impl FnOnce() -> u64) -> bool {
+        let idle = self.card_budget.is_some_and(|mib| match vram() {
+            0 => false,
+            bytes => mib >= bytes >> 20,
+        });
+        if idle {
+            self.card_budget = None;
+        }
+        idle
+    }
 }
 
 fn budget_mb_supported(amount: u64) -> bool {
@@ -1198,6 +1265,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn xbox_triggers_are_on_by_default_and_in_older_files() {
+        assert!(Config::default().launch.xbox_triggers);
+        let old: Config = serde_json::from_str(r#"{"launch":{"xboxLed":"off"}}"#).unwrap();
+        assert!(old.launch.xbox_triggers);
+        let off: Config = serde_json::from_str(r#"{"launch":{"xboxTriggers":false}}"#).unwrap();
+        assert!(!off.launch.xbox_triggers);
+    }
+
+    #[test]
     fn profiles_from_before_the_engine_choice_take_the_default() {
         let old: Config = serde_json::from_str(r#"{"launch":{"console":"series-x"}}"#).unwrap();
         assert_eq!(old.launch.engine, DEFAULT_ENGINE);
@@ -1411,6 +1487,21 @@ mod tests {
     }
 
     #[test]
+    fn there_is_no_cap_on_all_pictures_unless_chosen() {
+        // An older file has no frameCap.
+        let mut config: Config = serde_json::from_str(r#"{"launch":{"useMfgUnlocker":true}}"#).unwrap();
+        assert_eq!(config.launch.frame_cap, FRAME_CAP_OFF);
+        for cap in FRAME_CAPS {
+            config.launch.frame_cap = cap.into();
+            config.validate().unwrap();
+            let saved = serde_json::to_string(&config).unwrap();
+            assert_eq!(serde_json::from_str::<Config>(&saved).unwrap().launch.frame_cap, cap, "{saved}");
+        }
+        config.launch.frame_cap = "5".into();
+        assert_eq!(config.validate().unwrap_err().to_string(), "Choose a supported total FPS cap");
+    }
+
+    #[test]
     fn the_frame_generation_camera_is_the_games_own_unless_chosen() {
         // An older file has no fgCamera.
         let mut config: Config = serde_json::from_str(r#"{"launch":{"useMfgUnlocker":true}}"#).unwrap();
@@ -1466,6 +1557,26 @@ mod tests {
             config.validate().unwrap_err().to_string(),
             "Choose a supported DLSS INT8 mode"
         );
+    }
+
+    #[test]
+    fn frame_generation_stays_as_it_was_until_xess_is_chosen() {
+        let old: Config = serde_json::from_str(r#"{"launch":{"dlssInt8":"m-int8","useMfgUnlocker":true}}"#).unwrap();
+        assert_eq!((old.launch.dlss_int8_fg_engine.as_str(), old.launch.xemfg_standalone), (FG_ENGINE_DLSS, false));
+        let mut config = Config::default();
+        assert_eq!((config.launch.dlss_int8_fg_engine.as_str(), config.launch.xemfg_standalone), (FG_ENGINE_DLSS, false));
+
+        config.launch.dlss_int8_fg_engine = FG_ENGINE_XESS.into();
+        config.launch.xemfg_standalone = true;
+        config.validate().unwrap();
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains(r#""dlssInt8FgEngine":"xess""#) && json.contains(r#""xemfgStandalone":true"#), "{json}");
+        assert_eq!(serde_json::from_str::<Config>(&json).unwrap(), config);
+
+        config.launch.dlss_int8_fg_engine = "fsr".into();
+        assert!(config.validate().is_err());
+        assert!(config.repair_values());
+        assert_eq!(config.launch.dlss_int8_fg_engine, FG_ENGINE_DLSS);
     }
 
     #[test]
@@ -1531,7 +1642,7 @@ mod tests {
             &path,
             concat!(
                 "\u{feff}",
-                r##"{"launch":{"console":"series-z","consoleReviewed":true,"resolution":"9999x9999","prepareMode":"weird","dlssPreset":"Q","dlssInt8":"m-int4","mipBias":"blurry","cpuProfile":"warp","fgCamera":"sideways","trophySize":"huge","trophyPlace":"middle","trophyVolume":"loudest","texturePolicy":"tiny","rainBarriers":"on","streamBudget":0,"cardBudget":18446744073709551615,"keptMipsMb":512,"dstorageCacheGb":18446744073709551615,"skipIntro":false},"theme":{"preset":"neon","colors":{"accent":"#xyzxyz","bg":"#123abc","obsolete":"#abcdef"}}}"##
+                r##"{"launch":{"console":"series-z","consoleReviewed":true,"resolution":"9999x9999","prepareMode":"weird","dlssPreset":"Q","dlssInt8":"m-int4","mipBias":"blurry","cpuProfile":"warp","fgCamera":"sideways","frameCap":"59.94","trophySize":"huge","trophyPlace":"middle","trophyVolume":"loudest","texturePolicy":"tiny","rainBarriers":"on","streamBudget":0,"cardBudget":18446744073709551615,"keptMipsMb":512,"dstorageCacheGb":18446744073709551615,"skipIntro":false},"theme":{"preset":"neon","colors":{"accent":"#xyzxyz","bg":"#123abc","obsolete":"#abcdef"}}}"##
             ),
         )
         .unwrap();
@@ -1545,7 +1656,7 @@ mod tests {
         assert_eq!(launch.dlss_int8, "off");
         assert_eq!((launch.mip_bias, launch.mip_bias_mode.as_str()), (None, "stable"));
         assert_eq!(launch.cpu_profile, "custom");
-        assert_eq!(launch.fg_camera, FG_CAMERA_REAL);
+        assert_eq!((launch.fg_camera.as_str(), launch.frame_cap.as_str()), (FG_CAMERA_REAL, FRAME_CAP_OFF));
         assert_eq!([&launch.trophy_size, &launch.trophy_place, &launch.trophy_volume], ["normal", "top", "normal"]);
         assert_eq!((&launch.texture_policy, &launch.rain_barriers), (&None, &None));
         assert_eq!((launch.stream_budget, launch.card_budget, launch.dstorage_cache_gb), (None, None, None));
@@ -1666,11 +1777,28 @@ mod tests {
     }
 
     #[test]
+    fn a_card_budget_that_limits_nothing_goes_back_to_auto() {
+        // An RTX 4060 has 7956 MiB, and Windows gives about 7.0 GiB of them.
+        let after = |saved, vram_mib: u64| {
+            let mut launch = LaunchOptions { card_budget: saved, ..LaunchOptions::default() };
+            let changed = launch.drop_idle_card_budget(|| vram_mib << 20);
+            assert_eq!(changed, launch.card_budget != saved);
+            launch.card_budget
+        };
+        assert_eq!([8000, 8192, 7956].map(|mib| after(Some(mib), 7956)), [None; 3]);
+        assert_eq!(after(Some(6144), 7956), Some(6144), "a real limit stays");
+        assert_eq!(after(Some(8000), 12_028), Some(8000), "a real limit on a larger card");
+        assert_eq!(after(Some(8000), 0), Some(8000), "an unknown card");
+        assert_eq!(after(None, 7956), None);
+    }
+
+    #[test]
     fn config_round_trips_paths_launch_and_palette() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::initial(dir.path());
         config.launch.resolution = "2560x1440".into();
-        config.launch.card_budget = Some(6144);
+        // (Below what any card has, or `load` takes it for no limit.)
+        config.launch.card_budget = Some(64);
         config.theme.preset = "paper".into();
         config
             .theme
@@ -1726,5 +1854,43 @@ mod tests {
         assert!(json.contains(r#""amdFoliageFix":true"#), "{json}");
         let back: Config = serde_json::from_str(&json).unwrap();
         assert!(back.launch.amd_foliage_fix);
+    }
+
+    #[test]
+    fn rdna2_shadow_fix_defaults_on_and_round_trips() {
+        let old: Config = serde_json::from_str(r#"{"launch":{}}"#).unwrap();
+        assert!(old.launch.rdna2_shadow_fix);
+
+        let mut cfg = Config::default();
+        assert!(cfg.launch.rdna2_shadow_fix);
+        cfg.launch.rdna2_shadow_fix = false;
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains(r#""rdna2ShadowFix":false"#), "{json}");
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert!(!back.launch.rdna2_shadow_fix);
+    }
+
+    #[test]
+    fn dev_updates_default_on_and_round_trip() {
+        assert!(Config::default().launch.allow_dev_updates);
+        // Files from before the option, and from the old fork, whose switch does not carry over.
+        for old in [
+            r#"{}"#,
+            r#"{"launch":{}}"#,
+            r#"{"launch":{"includeMarcUpdates":false}}"#,
+            r#"{"includeMarcUpdates":false,"launch":{"vsync":true}}"#,
+        ] {
+            assert!(Config::parse_saved(old.as_bytes()).unwrap().launch.allow_dev_updates, "{old}");
+        }
+        // Switched off stays off.
+        let off = br#"{"launch":{"allowDevUpdates":false}}"#;
+        assert!(!Config::parse_saved(off).unwrap().launch.allow_dev_updates);
+        let mut config = Config::default();
+        for allow in [false, true] {
+            config.launch.allow_dev_updates = allow;
+            let json = serde_json::to_string(&config).unwrap();
+            assert!(json.contains(&format!(r#""allowDevUpdates":{allow}"#)), "{json}");
+            assert_eq!(Config::parse_saved(json.as_bytes()).unwrap(), config);
+        }
     }
 }
