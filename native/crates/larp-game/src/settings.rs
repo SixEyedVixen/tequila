@@ -102,8 +102,6 @@ pub enum Target {
     FirstPerson,
     /// Horizontal field of view in whole degrees at 16:9. Default leaves the camera alone.
     FirstPersonFov,
-    /// The key that switches first and third person, as a virtual key: 0 none.
-    FirstPersonKey,
     /// One of the title's screen effects ([`ScreenEffect`]): 0 left out, 1 kept (the
     /// title's own look).
     ScreenEffect(ScreenEffect),
@@ -322,7 +320,6 @@ impl Target {
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
-            Target::FirstPersonKey => Some("f7"),
             Target::ScreenEffect(_) => Some("on"),
             Target::Darkening => Some("custom"),
             Target::Light(of) => Some(of.usual()),
@@ -393,7 +390,6 @@ impl Target {
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov
-            | Target::FirstPersonKey
             | Target::ScreenEffect(_)
             | Target::Darkening
             | Target::Light(_)
@@ -756,11 +752,6 @@ const PANEL_OPACITIES: &[Choice] = &[
     c("90%", 0.90),
     c("100%", 1.0),
 ];
-/// `first_person_key`: F7, or a key that neither the layer nor the default bindings use.
-const FIRST_PERSON_KEYS: &[Choice] = &[
-    c("f7", 0x76 as f64), c("insert", 0x2D as f64), c("home", 0x24 as f64), c("end", 0x23 as f64),
-    c("pause", 0x13 as f64), c("scrolllock", 0x91 as f64), c("off", 0.0),
-];
 /// `perf_alerts`, in the order the launcher and F10 offer them.
 const PERF_ALERTS: &[Choice] = &[c("auto", 1.0), c("always", 2.0), c("off", 0.0)];
 /// Nits for the title's HDR peak brightness.
@@ -1027,7 +1018,7 @@ const TIME_LENGTHS: &[Choice] = &[
 ];
 
 /// So many of [`SETTINGS`], the first ones, are Tequila's; those after them only this way to run the game has.
-pub const TEQUILAS: usize = 163;
+pub const TEQUILAS: usize = 162;
 
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
@@ -1421,16 +1412,6 @@ pub const SETTINGS: &[Setting] = &[
             100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
             110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
         ],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "first_person_key",
-        page: Page::Picture,
-        label: "First-person key",
-        about: "The key that switches first and third person. Off leaves F7 to the game.",
-        target: Target::FirstPersonKey,
-        choices: FIRST_PERSON_KEYS,
         when: When::Now,
         env: None,
     },

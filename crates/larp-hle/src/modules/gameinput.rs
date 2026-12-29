@@ -719,48 +719,6 @@ fn the_alert_key_is_the_one_the_alerts_name_and_no_other_hotkey() {
 }
 
 #[test]
-fn the_first_person_key_is_the_one_chosen_and_the_title_gets_the_others() {
-    // The settings and the menu are process-wide: a child of its own.
-    const CHILD: &str = "LARP_TEST_FIRST_PERSON_KEY";
-    if std::env::var(CHILD).is_err() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
-            .env(CHILD, "1")
-            .env_remove("LARP_FIRST_PERSON")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed;"),
-            "{stdout}{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return;
-    }
-    let path = std::env::temp_dir().join(format!("larp-first-person-key-{}.ini", std::process::id()));
-    let press = |vk: u8| {
-        let before = crate::firstperson::on();
-        let keys = vec![KeyState { virtual_key: vk, ..Default::default() }];
-        let (_, left) = hotkeys_and_menu(PadState::default(), keys, Default::default(), false);
-        hotkeys_and_menu(PadState::default(), Vec::new(), Default::default(), false);
-        // Whether the view changed, and whether the title was given the key.
-        (crate::firstperson::on() != before, !left.is_empty())
-    };
-    let (ours, titles) = ((true, false), (false, true));
-    for (line, f7, insert) in [
-        ("", ours, titles),
-        ("first_person_key = insert\n", titles, ours),
-        ("first_person_key = off\n", titles, titles),
-        ("first_person_key = default\n", ours, titles),
-    ] {
-        std::fs::write(&path, format!("[picture]\n{line}")).unwrap();
-        crate::settings::load(path.clone());
-        assert_eq!((press(F7), press(0x2D)), (f7, insert), "{line}");
-    }
-    std::fs::remove_file(path).unwrap();
-}
-
-#[test]
 fn alert_key_waits_for_the_settings_menu() {
     use larp_gpu::overlay::advisor;
 
@@ -1009,25 +967,13 @@ fn solo_view_replays_but_never_crosses_a_disconnect() {
     assert_eq!(sample(4, 950_000, MENU), (false, MENU));
 }
 
-/// The key that switches first and third person (`first_person_key`); 0: none.
-static FIRST_PERSON_KEY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(F7);
-const F7: u8 = 0x76;
-
-/// `None`: F7, as if nothing was chosen.
-pub(crate) fn set_first_person_key(vk: Option<u8>) {
-    FIRST_PERSON_KEY.store(vk.unwrap_or(F7), Ordering::Relaxed);
-}
-
-fn is_first_person_key(vk: u8) -> bool {
-    vk != 0 && vk == FIRST_PERSON_KEY.load(Ordering::Relaxed)
-}
-
 /// Menu inputs held on the host's pads (joined) and keyboard.
 fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
     use crate::settings as menu;
-    // Virtual keys: F10, the arrows, Enter, Escape, Tab, Page Up, Page Down.
-    const KEYS: [(u8, u32); 10] = [
+    // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
+    const KEYS: [(u8, u32); 11] = [
         (0x79, menu::TOGGLE),
+        (0x76, menu::FIRST_PERSON),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
         (0x25, menu::LEFT),
@@ -1051,9 +997,6 @@ fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
         .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
-    if keys.iter().any(|k| is_first_person_key(k.virtual_key)) {
-        held |= menu::FIRST_PERSON;
-    }
     held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
     // The left stick as a d-pad.
     for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
@@ -1251,7 +1194,7 @@ fn menu_back_sources_remain_distinct() {
 // B is joined across devices. Leave it down if any visible source is a
 // fresh press, including a script sharing slot zero with a physical pad.
 fn filter_menu_input(pad: &mut PadState, keys: &mut Vec<KeyState>, back: u32, closing: u32) {
-    keys.retain(|key| !is_first_person_key(key.virtual_key) && !mnk::closing_key(key.virtual_key, closing));
+    keys.retain(|key| key.virtual_key != 0x76 && !mnk::closing_key(key.virtual_key, closing));
     if back != 0 && back & !closing == 0 {
         pad.buttons &= !B;
     }

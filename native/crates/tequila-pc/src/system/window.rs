@@ -308,6 +308,8 @@ enum Wish {
 
 /// In what comes with a key: it was down already.
 const STILL_DOWN: isize = 1 << 30;
+/// The key for looking through the eyes of the person played.
+const F7: usize = 0x76;
 /// The name of a timer.
 const HELD: usize = 0x850;
 
@@ -363,7 +365,7 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
     if crate::panels::message(message, wparam, lparam) {
         return Some(0);
     }
-    if message == WM_KEYDOWN && tequila_input::first_person_key().is_some_and(|vk| wparam == usize::from(vk)) && lparam & STILL_DOWN == 0 {
+    if message == WM_KEYDOWN && wparam == F7 && lparam & STILL_DOWN == 0 {
         crate::settings::change_first_person();
     }
     if let Some(answer) = MESSAGES.get().and_then(|messages| messages(window, message, wparam, lparam)) {

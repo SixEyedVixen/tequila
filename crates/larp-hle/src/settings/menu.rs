@@ -33,8 +33,7 @@ pub const BACK: u32 = 0x20;
 pub const PREV_PAGE: u32 = 0x40;
 pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
-/// F7, or the `first_person_key` chosen, switches the `first_person` option
-/// even when the menu is closed.
+/// F7 switches the `first_person` option even when the menu is closed.
 pub const FIRST_PERSON: u32 = 0x200;
 /// F3 switches the `neural_rendering` option while the menu is closed.
 const NEURAL_VK: u8 = 0x72;
@@ -270,7 +269,7 @@ impl Default for Menu {
 fn picture_page(key: &str) -> usize {
     match key {
         "hdr" | "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white"
-        | "gamma" | "first_person" | "first_person_fov" | "first_person_key" | "depth_of_field" | "vignette"
+        | "gamma" | "first_person" | "first_person_fov" | "depth_of_field" | "vignette"
         | "aim_vignette" | "dark_edges" | "heat_haze" | "yellow_filter" | "motion_blur" | "motion_blur_limit"
         | "motion_blur_scale" | "scaling_mode" | "taa" | "sync_interval" | "rain_fix"
         | "panel_scale" | "perf_alerts" => HDR_FX_PAGE,
@@ -2132,7 +2131,7 @@ mod tests {
             "hdr", "hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white",
         ]));
         for key in [
-            "gamma", "first_person", "first_person_fov", "first_person_key", "depth_of_field", "vignette",
+            "gamma", "first_person", "first_person_fov", "depth_of_field", "vignette",
             "aim_vignette", "dark_edges", "heat_haze", "yellow_filter", "motion_blur", "motion_blur_limit",
             "motion_blur_scale", "scaling_mode", "taa", "sync_interval",
             "panel_scale", "perf_alerts",
