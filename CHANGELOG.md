@@ -5,6 +5,7 @@
 - **Gyro aiming and steering** for DualShock 4, DualSense and SDL motion pads, in Settings → Keybinds.
 - **Dynamic Weather & Seasons** (by kGierek): seasons, shares of rain, storms, fog and clouds, rain length, hurricanes, falling snow, day and night length, and a weather picker, on a Weather page in F10 and in Settings → Game. It takes the place of Tequila's own version of the weather fix.
 - Hurricanes end when their hours are over, whatever the rain length.
+- Showers, rain and drizzle come with a closed, grey sky instead of a sunny one, also when the game fades a weather in after a mission or for a script (after kGierek's 0.9.2).
 - Both are in the classic engine and in the native version. See `docs/gyro-weather.md`.
 
 ## v0.8.1 (2026-12-28) — Stability, lower VRAM fragmentation, less GI ghosting and safer shader preparation

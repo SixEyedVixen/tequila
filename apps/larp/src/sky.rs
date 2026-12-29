@@ -148,6 +148,9 @@ struct Types {
     count: usize,
 }
 
+/// The base type for drizzle rains from a blue sky with some clouds. The rain fix leaves the base types as they are.
+const BLUE_DRIZZLE: usize = 7;
+
 impl Types {
     /// # Safety
     /// `base` is the mapped title.
@@ -405,7 +408,7 @@ pub(crate) unsafe fn mission_types(base: usize) -> Vec<usize> {
 /// base types and every season's), for the weathers from every season. A
 /// tropical storm stands in only for another, so none comes to a season that
 /// has none, unless `tropical_anywhere` (hurricanes on in every season). Never
-/// a hurricane: none is of the same look.
+/// a hurricane: none is of the same look. Nor the base type for drizzle ([`BLUE_DRIZZLE`]).
 ///
 /// # Safety
 /// As [`wet_level`].
@@ -417,7 +420,7 @@ pub(crate) unsafe fn types_like(base: usize, like: i32, tropical_anywhere: bool)
     let look = look_of_kind(kind);
     let missions: Vec<usize> = unsafe { mission_types(base) };
     (0..types.count)
-        .filter(|i| !missions.contains(i))
+        .filter(|i| !missions.contains(i) && *i != BLUE_DRIZZLE)
         .filter(|&i| {
             let k = unsafe { types.kind(i) };
             look_of_kind(k) == look && (tropical_anywhere || tropical(k) == tropical(kind))
