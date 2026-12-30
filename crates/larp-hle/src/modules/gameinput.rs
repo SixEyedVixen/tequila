@@ -2751,7 +2751,7 @@ impl State {
                 Some(Value::Keys(keys)) => keys.as_slice(),
                 _ => &[],
             };
-            menumouse::on_keys(&keys, previous, crate::mouselook::ui_mode);
+            menumouse::on_keys(&keys, previous, crate::mouselook::ui_mode, mnk::only_button);
         }
         let typed = self.taps.poll(typed, retain_taps, now);
         // The pads' presses too: none fits between two of the title's reads
