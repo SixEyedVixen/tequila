@@ -14,7 +14,7 @@
 //! build has a weather hook table (`larp_game::hooks::Hooks::weather`). They
 //! are not installed, and no state of theirs is armed, otherwise.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,48 @@ static AT: OnceLock<At> = OnceLock::new();
 
 fn at() -> &'static At {
     AT.get().expect("weather hooks installed before title runs")
+}
+
+/// The types on screen and next at the last update, for the view's log.
+static NOW_TYPE: AtomicI32 = AtomicI32::new(-1);
+static NEXT_TYPE: AtomicI32 = AtomicI32::new(-1);
+
+/// The name hashes of the weather on screen and of the one it turns into (0: not known). Looked
+/// up when asked, so that the weather update itself only notes the types.
+pub(super) fn kinds() -> (u32, u32) {
+    let Some(t) = AT.get() else { return (0, 0) };
+    // SAFETY: the hooks are in, so the title's globals are mapped; a type's record is read with care.
+    let kind = |of: &AtomicI32| unsafe { type_kind(t, of.load(Ordering::Relaxed)) }.unwrap_or(0);
+    (kind(&NOW_TYPE), kind(&NEXT_TYPE))
+}
+
+/// The kind of a type (its name hash), from the type's record in the title's table; a base type
+/// is its own kind. `rain.rs` has the layout.
+unsafe fn type_kind(t: &At, type_idx: i32) -> Option<u32> {
+    const STRIDE: usize = 0x38;
+    const BASE_TYPES: i32 = 17;
+    let g = &t.w.globals;
+    let count = unsafe { get::<u32>(t.g(g.type_count)) };
+    let table = unsafe { get::<usize>(t.g(g.types_ptr)) };
+    if table == 0 || count > 512 || !u32::try_from(type_idx).is_ok_and(|i| i < count) {
+        return None;
+    }
+    record_kind(table + type_idx as usize * STRIDE, type_idx < BASE_TYPES)
+}
+
+/// `None` for a record that is not filled in yet. A load may rebuild the table, so Windows checks
+/// each address: a stale one must not end the game.
+fn record_kind(record: usize, base_type: bool) -> Option<u32> {
+    const KIND: usize = 0x30;
+    fn read<const N: usize>(address: usize) -> Option<[u8; N]> {
+        let mut bytes = [0; N];
+        super::image::read(address, &mut bytes).then_some(bytes)
+    }
+    let name = match usize::from_le_bytes(read(record + KIND)?) {
+        0 if base_type => record,
+        kind => kind,
+    };
+    read(name).map(u32::from_le_bytes)
 }
 
 // Original trampolines populated by `larp_loader::detour`.
@@ -2243,6 +2285,13 @@ extern "system" fn hook_update_dynamic() {
         let release_in_flight = rel_pending != 0 || (over_type != -1 && pers_after == 0);
         let script_trans_active = script_prev != -1 && script_next != -1;
 
+        // The weather on screen: one type, or the way from one to the next.
+        let prev_type = get::<i32>(t.g(g.prev_type_idx));
+        let next_type = get::<i32>(t.g(g.next_type_idx));
+        let on_screen = if next_type >= 0 && get::<f32>(t.g(g.type_interp)) >= 0.5 { next_type } else { prev_type };
+        NOW_TYPE.store(on_screen, Ordering::Relaxed);
+        NEXT_TYPE.store(next_type, Ordering::Relaxed);
+
         let mut release_reason: Option<&'static str> = None;
         let mut sync_target: Option<(i32, &'static str)> = None;
 
@@ -2472,13 +2521,14 @@ fn env_enabled() -> bool {
     *ON.get_or_init(|| parse_enabled(std::env::var("LARP_WEATHER_FIX").ok().as_deref()))
 }
 
-/// Atomically places the 1 byte patch + 10 detours; if ANY site fails to patch
+/// Atomically places the three-byte patch and ten detours. If any site fails to patch
 /// or detour, rolls back every previously placed site and clears its original
 /// trampoline pointer so the title is never left half-patched (review fix on
 /// LarpCity PR #3715).
 fn install_all_atomic<FPatch, FDetour, FRestore>(
     w: Weather,
     base: usize,
+    installed: &OnceLock<At>,
     detours: &[(&str, Function, usize, &AtomicUsize); 10],
     mut apply_patch: FPatch,
     mut apply_detour: FDetour,
@@ -2508,6 +2558,8 @@ where
         placed_detours.push((base + f.rva, f.entry, original));
     }
 
+    // Publish the installation only after all eleven sites have succeeded.
+    let _ = installed.set(At { w, base, is_1021: crate::engine::sky::is_target_build(crate::title::BUILD) });
     Ok(1 + placed_detours.len())
 }
 
@@ -2527,6 +2579,23 @@ unsafe fn restore_code_bytes(target: usize, orig: &[u8]) {
 /// Whether the built-in fixes were installed (their `update_dynamic` hook too).
 pub fn installed() -> bool {
     AT.get().is_some()
+}
+
+/// The original bytes at the patch and all ten detours, in installation order.
+pub(super) fn expected_sites(w: &Weather) -> [(&'static str, usize, &'static [u8]); 11] {
+    [
+        ("overtime_persist_patch", w.overtime_persist_patch.rva, w.overtime_persist_patch.old),
+        ("clear_weather_persist", w.clear_weather_persist.rva, w.clear_weather_persist.entry),
+        ("reset_weather_overrides", w.reset_weather_overrides.rva, w.reset_weather_overrides.entry),
+        ("find_weather_in_season", w.find_weather_in_season.rva, w.find_weather_in_season.entry),
+        ("handoff_to_dynamic", w.handoff_to_dynamic.rva, w.handoff_to_dynamic.entry),
+        ("eval_offset_hours", w.eval_offset_hours.rva, w.eval_offset_hours.entry),
+        ("get_prev_day_pattern", w.get_prev_day_pattern.rva, w.get_prev_day_pattern.entry),
+        ("update_dynamic", w.update_dynamic.rva, w.update_dynamic.entry),
+        ("update_overtime", w.update_overtime.rva, w.update_overtime.entry),
+        ("weather_clock_save", w.weather_clock_save.rva, w.weather_clock_save.entry),
+        ("weather_clock_load", w.weather_clock_load.rva, w.weather_clock_load.entry),
+    ]
 }
 
 /// Installs the dynamic weather and season fixes in the mapped image at `base`
@@ -2551,20 +2620,7 @@ pub(super) fn install(base: usize) {
     // that arm state (the season sync, whose `PENDING_SEASON_SYNC` starts set,
     // and the watchdog) would then drive a schedule the missing site was
     // supposed to feed.
-    let expected: [(&str, usize, &[u8]); 11] = [
-        ("overtime_persist_patch", w.overtime_persist_patch.rva, w.overtime_persist_patch.old),
-        ("clear_weather_persist", w.clear_weather_persist.rva, w.clear_weather_persist.entry),
-        ("reset_weather_overrides", w.reset_weather_overrides.rva, w.reset_weather_overrides.entry),
-        ("find_weather_in_season", w.find_weather_in_season.rva, w.find_weather_in_season.entry),
-        ("handoff_to_dynamic", w.handoff_to_dynamic.rva, w.handoff_to_dynamic.entry),
-        ("eval_offset_hours", w.eval_offset_hours.rva, w.eval_offset_hours.entry),
-        ("get_prev_day_pattern", w.get_prev_day_pattern.rva, w.get_prev_day_pattern.entry),
-        ("update_dynamic", w.update_dynamic.rva, w.update_dynamic.entry),
-        ("update_overtime", w.update_overtime.rva, w.update_overtime.entry),
-        ("weather_clock_save", w.weather_clock_save.rva, w.weather_clock_save.entry),
-        ("weather_clock_load", w.weather_clock_load.rva, w.weather_clock_load.entry),
-    ];
-    for (name, rva, want) in expected {
+    for (name, rva, want) in expected_sites(&w) {
         // SAFETY: the table is for this exact image (its BLAKE3 hash), mapped
         // at `base`, and no title code runs yet.
         let got = unsafe { core::slice::from_raw_parts((base + rva) as *const u8, want.len()) };
@@ -2643,6 +2699,7 @@ pub(super) fn install(base: usize) {
     match install_all_atomic(
         w,
         base,
+        &AT,
         &detours,
         // SAFETY: all 11 sites were verified above before any title thread runs.
         |addr, old, new| unsafe { larp_loader::patch(addr, old, new) }.map_err(|e| e.to_string()),
@@ -2652,8 +2709,6 @@ pub(super) fn install(base: usize) {
         |addr, orig| unsafe { restore_code_bytes(addr, orig) },
     ) {
         Ok(placed) => {
-            // Publish `AT` ONLY after all 11 hooks succeed atomically.
-            let _ = AT.set(At { w, base, is_1021: crate::engine::sky::is_target_build(crate::title::BUILD) });
             tracing::info!("weather: dynamic weather & season fixes installed ({placed}/11 hooks)");
         }
         Err(why) => {
@@ -2665,7 +2720,7 @@ pub(super) fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::{
-        AT, AtomicUsize, CLOCK_RUNNING_WINDOW, Chooser, Duration, Instant, Ordering, SEASON_BAG, SeasonPlan, WatchdogState, install_all_atomic,
+        AtomicUsize, CLOCK_RUNNING_WINDOW, Chooser, Duration, Instant, OnceLock, Ordering, SEASON_BAG, SeasonPlan, WatchdogState, install_all_atomic,
         is_jump, parse_enabled, parse_season_mode,
     };
 
@@ -3119,9 +3174,12 @@ mod tests {
         let patched: std::cell::RefCell<std::collections::BTreeMap<usize, Vec<u8>>> =
             std::cell::RefCell::new(std::collections::BTreeMap::new());
         let mut detour_calls = 0usize;
+        // The retail program test can already have installed the real hooks in this process.
+        let installed = OnceLock::new();
         let result = install_all_atomic(
             w,
             0x1000_0000,
+            &installed,
             &detours,
             |addr, _old, new| {
                 patched.borrow_mut().insert(addr, new.to_vec());
@@ -3142,7 +3200,7 @@ mod tests {
         );
 
         assert!(result.is_err(), "injected failure must fail installation");
-        assert!(AT.get().is_none(), "AT must stay unset on failed install");
+        assert!(installed.get().is_none(), "AT must stay unset on failed install");
         let patched = patched.borrow();
         // Byte patch and detours #1..#3 must all have been restored to original bytes.
         assert_eq!(patched.get(&(0x1000_0000 + w.overtime_persist_patch.rva)).map(Vec::as_slice), Some(w.overtime_persist_patch.old));
